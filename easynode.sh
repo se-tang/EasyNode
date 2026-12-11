@@ -1393,21 +1393,17 @@ BOX_W=62
 # 颜色：仅绿/黄/红；非终端或 NO_COLOR 时关闭
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
     GREEN=$'\033[32m'
-    BGREEN=$'\033[1;32m'
-    BYELLOW=$'\033[1;33m'
-    BG_GREEN=$'\033[1;30;42m'
-    BG_YELLOW=$'\033[1;30;43m'
     YELLOW=$'\033[33m'
     RED=$'\033[31m'
+    HL_DIRECT=$'\033[1;30;42m'
+    HL_OPT=$'\033[1;30;46m'
     RESET=$'\033[0m'
 else
     GREEN=""
-    BGREEN=""
-    BYELLOW=""
-    BG_GREEN=""
-    BG_YELLOW=""
     YELLOW=""
     RED=""
+    HL_DIRECT=""
+    HL_OPT=""
     RESET=""
 fi
 
@@ -1901,13 +1897,13 @@ page_deploy(){
         opt_link=$(cat "$BASE_DIR/node-opt.txt" 2>/dev/null || true)
         if [ -n "$direct_link" ]; then
             echo
-            echo -e "  ${BG_GREEN} 直连节点 ${RESET}"
-            echo -e "  ${BGREEN}${direct_link}${RESET}"
+            echo "  直连节点:"
+            echo -e "  ${HL_DIRECT}${direct_link}${RESET}"
         fi
         if [ -n "$opt_link" ]; then
             echo
-            echo -e "  ${BG_YELLOW} 优选节点 ${RESET}"
-            echo -e "  ${BYELLOW}${opt_link}${RESET}"
+            echo "  优选节点:"
+            echo -e "  ${HL_OPT}${opt_link}${RESET}"
         fi
     else
         echo -e "  ${RED}✗ 部署失败，请查看 /var/log/easynode-install.log${RESET}"
