@@ -333,10 +333,20 @@ sleep 1
 # 安装依赖（精简：去掉 wget/jq，--no-install-recommends）
 #############################################
 
+has_zip_tool(){
+    command -v unzip >/dev/null 2>&1 && return 0
+    command -v python3 >/dev/null 2>&1 && return 0
+    command -v bsdtar >/dev/null 2>&1 && return 0
+    if command -v busybox >/dev/null 2>&1 && busybox --list 2>/dev/null | grep -qx unzip; then
+        return 0
+    fi
+    return 1
+}
+
 install_dependencies(){
 NEED=""
 command -v curl >/dev/null 2>&1 || NEED="$NEED curl"
-command -v unzip >/dev/null 2>&1 || NEED="$NEED unzip"
+has_zip_tool || NEED="$NEED unzip"
 
 # 实时计算总可用内存（物理内存 + 已启用 Swap，MB）
 local total_vm=512
@@ -344,12 +354,12 @@ if [ -r /proc/meminfo ]; then
     total_vm=$(awk '/^(MemTotal|SwapTotal):/ {s+=$2} END {printf "%.0f", s/1024}' /proc/meminfo 2>/dev/null || echo 512)
 fi
 
-# 小内存 Debian/Ubuntu 无足够 Swap 时，apt-get update 极易触发 OOM 杀进程/断 SSH；
-# qrencode 属于可选功能，仅在 Alpine（apk 极轻量）或总内存+Swap >= 192MB 时默认安装。
+# 小内存无足够 Swap 时，包管理器极易触发 OOM 杀进程/断 SSH；
+# qrencode 属于可选功能：Alpine 需总内存+Swap >= 96MB，Debian/Ubuntu 需 >= 192MB 才默认安装。
 if ! command -v qrencode >/dev/null 2>&1; then
-    if [ "$PKG" = "apk" ]; then
+    if [ "$PKG" = "apk" ] && [ "${total_vm:-0}" -ge 96 ]; then
         NEED="$NEED libqrencode-tools"
-    elif [ "${total_vm:-0}" -ge 192 ]; then
+    elif [ "$PKG" = "apt" ] && [ "${total_vm:-0}" -ge 192 ]; then
         NEED="$NEED qrencode"
     fi
 fi
@@ -366,8 +376,10 @@ apt)
     export DEBIAN_FRONTEND=noninteractive
     sync
     { echo 3 > /proc/sys/vm/drop_caches; } 2>/dev/null || true
-    apt-get -o Acquire::Languages=none -o APT::Periodic::Enable=0 update -qq >/dev/null 2>&1
-    apt-get -o Acquire::Languages=none install -y -qq --no-install-recommends $NEED >/dev/null 2>&1
+    apt-get -o Acquire::Languages=none -o APT::Periodic::Enable=0 -o APT::Cache-Start=4194304 -o APT::Cache-Grow=1048576 update -qq >/dev/null 2>&1
+    sync
+    { echo 3 > /proc/sys/vm/drop_caches; } 2>/dev/null || true
+    apt-get -o Acquire::Languages=none -o APT::Cache-Start=4194304 -o APT::Cache-Grow=1048576 install -y -qq --no-install-recommends $NEED >/dev/null 2>&1
     apt-get clean >/dev/null 2>&1
     ;;
 apk)
@@ -421,12 +433,36 @@ echo "  下载 Xray..."
 DID_HEAVY_IO=1
 curl -fsSL --retry 5 --connect-timeout 15 "$URL" -o "$TMP"
 
-if ! unzip -p "$TMP" xray 2>/dev/null | dd of=/usr/local/bin/xray bs=1M oflag=direct 2>/dev/null; then
-    if ! unzip -p "$TMP" xray 2>/dev/null | dd of=/usr/local/bin/xray bs=1M conv=fdatasync 2>/dev/null; then
+if command -v unzip >/dev/null 2>&1; then
+    if ! unzip -p "$TMP" xray 2>/dev/null | dd of=/usr/local/bin/xray bs=1M oflag=direct 2>/dev/null; then
+        if ! unzip -p "$TMP" xray 2>/dev/null | dd of=/usr/local/bin/xray bs=1M conv=fdatasync 2>/dev/null; then
+            echo -e "${RED}Xray 解压失败${RESET}"
+            rm -f "$TMP" /usr/local/bin/xray
+            exit 1
+        fi
+    fi
+elif command -v busybox >/dev/null 2>&1 && busybox --list 2>/dev/null | grep -qx unzip; then
+    if ! busybox unzip -p "$TMP" xray 2>/dev/null | dd of=/usr/local/bin/xray bs=1M conv=fdatasync 2>/dev/null; then
         echo -e "${RED}Xray 解压失败${RESET}"
         rm -f "$TMP" /usr/local/bin/xray
         exit 1
     fi
+elif command -v python3 >/dev/null 2>&1; then
+    if ! python3 -c 'import zipfile,shutil,sys; z=zipfile.ZipFile(sys.argv[1]); s=z.open("xray"); d=open(sys.argv[2],"wb"); shutil.copyfileobj(s,d,65536); s.close(); d.close(); z.close()' "$TMP" /usr/local/bin/xray 2>/dev/null; then
+        echo -e "${RED}Xray 解压失败${RESET}"
+        rm -f "$TMP" /usr/local/bin/xray
+        exit 1
+    fi
+elif command -v bsdtar >/dev/null 2>&1; then
+    if ! bsdtar -xOf "$TMP" xray 2>/dev/null | dd of=/usr/local/bin/xray bs=1M conv=fdatasync 2>/dev/null; then
+        echo -e "${RED}Xray 解压失败${RESET}"
+        rm -f "$TMP" /usr/local/bin/xray
+        exit 1
+    fi
+else
+    echo -e "${RED}缺少解压工具 (unzip/python3/bsdtar)，无法解压 Xray${RESET}"
+    rm -f "$TMP" /usr/local/bin/xray
+    exit 1
 fi
 
 chmod +x /usr/local/bin/xray
@@ -1748,6 +1784,12 @@ page_nodes(){
                         qr_vm=$(awk '/^(MemTotal|SwapTotal):/ {s+=$2} END {printf "%.0f", s/1024}' /proc/meminfo 2>/dev/null || echo 512)
                     fi
                     if command -v apk >/dev/null 2>&1; then
+                        if [ "${qr_vm:-0}" -lt 96 ]; then
+                            echo -e "  ${YELLOW}当前机器可用内存+Swap 仅 ${qr_vm}MB，安装二维码工具可能触发 OOM，已跳过。${RESET}"
+                            echo "  建议直接选 1 或 2 复制节点链接。"
+                            pause_back
+                            continue
+                        fi
                         echo "  正在安装二维码工具 (libqrencode-tools)..."
                         apk add --no-cache -q libqrencode-tools >/dev/null 2>&1 || true
                     elif command -v apt-get >/dev/null 2>&1; then
