@@ -337,16 +337,25 @@ install_dependencies(){
 NEED=""
 command -v curl >/dev/null 2>&1 || NEED="$NEED curl"
 command -v unzip >/dev/null 2>&1 || NEED="$NEED unzip"
+
+# 实时计算总可用内存（物理内存 + 已启用 Swap，MB）
+local total_vm=512
+if [ -r /proc/meminfo ]; then
+    total_vm=$(awk '/^(MemTotal|SwapTotal):/ {s+=$2} END {printf "%.0f", s/1024}' /proc/meminfo 2>/dev/null || echo 512)
+fi
+
+# 小内存 Debian/Ubuntu 无足够 Swap 时，apt-get update 极易触发 OOM 杀进程/断 SSH；
+# qrencode 属于可选功能，仅在 Alpine（apk 极轻量）或总内存+Swap >= 192MB 时默认安装。
 if ! command -v qrencode >/dev/null 2>&1; then
     if [ "$PKG" = "apk" ]; then
         NEED="$NEED libqrencode-tools"
-    else
+    elif [ "${total_vm:-0}" -ge 192 ]; then
         NEED="$NEED qrencode"
     fi
 fi
 
 if [ -z "$NEED" ]; then
-    echo -e "  依赖: curl/unzip/qrencode 已就绪"
+    echo -e "  依赖: 已就绪"
     return
 fi
 
@@ -355,8 +364,10 @@ DID_HEAVY_IO=1
 case $PKG in
 apt)
     export DEBIAN_FRONTEND=noninteractive
-    apt-get update -qq >/dev/null 2>&1
-    apt-get install -y -qq --no-install-recommends $NEED >/dev/null 2>&1
+    sync
+    { echo 3 > /proc/sys/vm/drop_caches; } 2>/dev/null || true
+    apt-get -o Acquire::Languages=none -o APT::Periodic::Enable=0 update -qq >/dev/null 2>&1
+    apt-get -o Acquire::Languages=none install -y -qq --no-install-recommends $NEED >/dev/null 2>&1
     apt-get clean >/dev/null 2>&1
     ;;
 apk)
@@ -1732,12 +1743,23 @@ page_nodes(){
             3)
                 echo
                 if ! command -v qrencode >/dev/null 2>&1; then
-                    echo "  正在安装二维码工具 (qrencode)..."
-                    if command -v apt-get >/dev/null 2>&1; then
-                        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && \
-                        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qrencode >/dev/null 2>&1 || true
-                    elif command -v apk >/dev/null 2>&1; then
+                    local qr_vm=512
+                    if [ -r /proc/meminfo ]; then
+                        qr_vm=$(awk '/^(MemTotal|SwapTotal):/ {s+=$2} END {printf "%.0f", s/1024}' /proc/meminfo 2>/dev/null || echo 512)
+                    fi
+                    if command -v apk >/dev/null 2>&1; then
+                        echo "  正在安装二维码工具 (libqrencode-tools)..."
                         apk add --no-cache -q libqrencode-tools >/dev/null 2>&1 || true
+                    elif command -v apt-get >/dev/null 2>&1; then
+                        if [ "${qr_vm:-0}" -lt 192 ]; then
+                            echo -e "  ${YELLOW}当前机器可用内存+Swap 仅 ${qr_vm}MB，运行 apt 安装 qrencode 可能触发 OOM，已跳过。${RESET}"
+                            echo "  建议直接选 1 或 2 复制节点链接。"
+                            pause_back
+                            continue
+                        fi
+                        echo "  正在安装二维码工具 (qrencode)..."
+                        DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Languages=none update -qq >/dev/null 2>&1 && \
+                        DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Languages=none install -y -qq --no-install-recommends qrencode >/dev/null 2>&1 || true
                     fi
                 fi
                 if ! command -v qrencode >/dev/null 2>&1; then
