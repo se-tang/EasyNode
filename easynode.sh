@@ -337,9 +337,16 @@ install_dependencies(){
 NEED=""
 command -v curl >/dev/null 2>&1 || NEED="$NEED curl"
 command -v unzip >/dev/null 2>&1 || NEED="$NEED unzip"
+if ! command -v qrencode >/dev/null 2>&1; then
+    if [ "$PKG" = "apk" ]; then
+        NEED="$NEED libqrencode-tools"
+    else
+        NEED="$NEED qrencode"
+    fi
+fi
 
 if [ -z "$NEED" ]; then
-    echo -e "  依赖: curl/unzip 已就绪"
+    echo -e "  依赖: curl/unzip/qrencode 已就绪"
     return
 fi
 
@@ -1703,12 +1710,16 @@ page_nodes(){
             3)
                 echo
                 if ! command -v qrencode >/dev/null 2>&1; then
-                    echo -e "  ${YELLOW}未安装 qrencode，无法生成二维码。${RESET}"
+                    echo "  正在安装二维码工具 (qrencode)..."
                     if command -v apt-get >/dev/null 2>&1; then
-                        echo "  安装命令: apt-get update && apt-get install -y qrencode"
+                        DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null 2>&1 && \
+                        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends qrencode >/dev/null 2>&1 || true
                     elif command -v apk >/dev/null 2>&1; then
-                        echo "  安装命令: apk add libqrencode-tools"
+                        apk add --no-cache -q libqrencode-tools >/dev/null 2>&1 || true
                     fi
+                fi
+                if ! command -v qrencode >/dev/null 2>&1; then
+                    echo -e "  ${RED}qrencode 安装失败，请检查软件源或网络${RESET}"
                     pause_back
                     continue
                 fi
@@ -1851,9 +1862,9 @@ page_logs(){
     echo
     echo "  [最近服务日志]"
     if [ "$init_mode" = "systemd" ] && command -v journalctl >/dev/null 2>&1; then
-        journalctl -u easynode-xray -u easynode-cloudflared -n 15 --no-pager 2>/dev/null | sed 's/^/  /'
+        journalctl -u easynode-xray -u easynode-cloudflared -n 5 --no-pager 2>/dev/null | sed 's/^/  /'
     elif [ -f /var/log/easynode-cloudflared.log ]; then
-        tail -n 15 /var/log/easynode-cloudflared.log 2>/dev/null | sed 's/^/  /'
+        tail -n 5 /var/log/easynode-cloudflared.log 2>/dev/null | sed 's/^/  /'
     else
         echo "  暂无可用日志"
     fi
