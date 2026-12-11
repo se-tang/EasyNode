@@ -791,18 +791,20 @@ if [ "$LOCAL_CODE" != "404" ]; then
 fi
 
 CODE=""
-for i in 1 2; do
-    CODE=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://$DOMAIN/" 2>/dev/null || true)
+for i in 1 2 3 4 5 6 7 8; do
+    CODE=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 4 "https://$DOMAIN/" 2>/dev/null || true)
     if [ "$CODE" = "404" ]; then
         VERIFY_OK=1
         break
     fi
-    if [ "$i" -eq 2 ]; then
-        CODE=$(curl -4 -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://$DOMAIN/" 2>/dev/null || true)
-        [ "$CODE" = "404" ] && VERIFY_OK=1
-    else
-        sleep 1
+    if [ $((i % 2)) -eq 0 ]; then
+        CODE=$(curl -4 -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 4 "https://$DOMAIN/" 2>/dev/null || true)
+        if [ "$CODE" = "404" ]; then
+            VERIFY_OK=1
+            break
+        fi
     fi
+    [ "$i" -lt 8 ] && sleep 2
 done
 
 if [ "$VERIFY_OK" -eq 1 ]; then
@@ -1382,7 +1384,7 @@ set -u
 
 BASE_DIR="/etc/easynode"
 VERSION="1.3.3"
-BOX_W=58
+BOX_W=62
 
 # 颜色：仅绿/黄/红；非终端或 NO_COLOR 时关闭
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -1470,9 +1472,9 @@ pad(){
     [ "$pad_n" -gt 0 ] && printf '%*s' "$pad_n" ""
 }
 
-box_top(){    printf '╭──────────────────────────────────────────────────────────╮\n'; }
-box_sep(){    printf '├──────────────────────────────────────────────────────────┤\n'; }
-box_bottom(){ printf '╰──────────────────────────────────────────────────────────╯\n'; }
+box_top(){    printf '╭──────────────────────────────────────────────────────────────╮\n'; }
+box_sep(){    printf '├──────────────────────────────────────────────────────────────┤\n'; }
+box_bottom(){ printf '╰──────────────────────────────────────────────────────────────╯\n'; }
 box_line(){   printf '│%s│\n' "$(pad "$1" "$BOX_W")"; }
 
 detect_init_mode(){
@@ -1497,9 +1499,10 @@ is_unit_active(){
 }
 
 rel_time(){
-    local ts_str="$1" ts now diff
+    local ts_str="$1" ts_clean ts now diff
     [ -n "$ts_str" ] || { echo "未知"; return; }
-    ts=$(date -d "$ts_str" +%s 2>/dev/null || true)
+    ts_clean=$(printf '%s' "$ts_str" | sed 's/[+-][0-9]\{4\}$//')
+    ts=$(date -d "$ts_clean" +%s 2>/dev/null || true)
     [ -n "$ts" ] || { echo "未知"; return; }
     now=$(date +%s)
     diff=$((now - ts))
@@ -1626,16 +1629,16 @@ render_main_panel(){
     box_sep
     box_line "$status_line"
     box_sep
-    box_line "$(pad "  Xray      : ${xray_str}" 32)隧道      : ${cf_str}"
-    box_line "$(pad "  内存      : ${mem_str}" 32)优选地址  : ${opt_dom}"
-    box_line "$(pad "  自愈守护  : ${guard_str}" 32)域名变更  : ${dom_rel}"
+    box_line "$(pad "  Xray      : ${xray_str}" 30)隧道      : ${cf_str}"
+    box_line "$(pad "  内存      : ${mem_str}" 30)优选地址  : ${opt_dom}"
+    box_line "$(pad "  自愈守护  : ${guard_str}" 30)域名变更  : ${dom_rel}"
     box_bottom
-    echo "  1. 部署 / 更新隧道节点      (Xray + CF 隧道 + 自愈)"
-    echo "  2. 查看 / 复制节点链接      (直连 · 优选)"
-    echo "  3. 切换优选地址             (换成其他域名或 IP)"
-    echo "  4. 重启 Xray / 隧道"
-    echo "  5. 自愈记录与日志"
-    echo "  6. 卸载清理"
+    echo "  1. 部署 / 更新节点        · 安装或更新 Xray 与隧道"
+    echo "  2. 查看 / 复制链接        · 直连节点 · 优选节点 · 二维码"
+    echo "  3. 切换优选地址           · 更换优选域名或 IP"
+    echo "  4. 重启 Xray / 隧道       · 重启服务并同步新域名"
+    echo "  5. 自愈记录与日志         · 健康状态与最近 5 条日志"
+    echo "  6. 卸载清理               · 移除所有服务与配置"
     echo "  0. 退出"
     if [ "$is_error" -eq 1 ]; then
         echo
@@ -1872,10 +1875,22 @@ page_logs(){
 }
 
 page_deploy(){
+    local direct_link opt_link
     echo
-    echo "  [部署 / 更新隧道节点]"
+    echo "  [部署 / 更新节点]"
     if curl -fsSL "https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh?$(date +%s)" | bash -s -- deploy --no-panel; then
-        echo -e "  ${GREEN}✓ 部署流程已结束${RESET}"
+        direct_link=$(cat "$BASE_DIR/node.txt" 2>/dev/null || true)
+        opt_link=$(cat "$BASE_DIR/node-opt.txt" 2>/dev/null || true)
+        if [ -n "$direct_link" ]; then
+            echo
+            echo "  直连节点:"
+            echo "  $direct_link"
+        fi
+        if [ -n "$opt_link" ]; then
+            echo
+            echo "  优选节点:"
+            echo "  $opt_link"
+        fi
     else
         echo -e "  ${RED}✗ 部署失败，请查看 /var/log/easynode-install.log${RESET}"
     fi
