@@ -1394,12 +1394,18 @@ BOX_W=62
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
     GREEN=$'\033[32m'
     BGREEN=$'\033[1;32m'
+    BYELLOW=$'\033[1;33m'
+    BG_GREEN=$'\033[1;30;42m'
+    BG_YELLOW=$'\033[1;30;43m'
     YELLOW=$'\033[33m'
     RED=$'\033[31m'
     RESET=$'\033[0m'
 else
     GREEN=""
     BGREEN=""
+    BYELLOW=""
+    BG_GREEN=""
+    BG_YELLOW=""
     YELLOW=""
     RED=""
     RESET=""
@@ -1527,7 +1533,10 @@ rel_time(){
 json_val(){
     local file="$1" key="$2"
     [ -f "$file" ] || return 0
-    sed -n "s/^[[:space:]]*\"${key}\"[[:space:]]*:[[:space:]]*\"\?\([^\",}]*\)\"\?.*/\1/p" "$file" 2>/dev/null | head -n1
+    awk -F'"' -v k="$key" '$2 == k {
+        if ($4 != "") { print $4; exit }
+        s = $3; gsub(/[^0-9A-Za-z._-]/, "", s); print s; exit
+    }' "$file" 2>/dev/null
 }
 
 render_main_panel(){
@@ -1892,13 +1901,13 @@ page_deploy(){
         opt_link=$(cat "$BASE_DIR/node-opt.txt" 2>/dev/null || true)
         if [ -n "$direct_link" ]; then
             echo
-            echo -e "  ${BGREEN}直连节点:${RESET}"
+            echo -e "  ${BG_GREEN} 直连节点 ${RESET}"
             echo -e "  ${BGREEN}${direct_link}${RESET}"
         fi
         if [ -n "$opt_link" ]; then
             echo
-            echo -e "  ${BGREEN}优选节点:${RESET}"
-            echo -e "  ${BGREEN}${opt_link}${RESET}"
+            echo -e "  ${BG_YELLOW} 优选节点 ${RESET}"
+            echo -e "  ${BYELLOW}${opt_link}${RESET}"
         fi
     else
         echo -e "  ${RED}✗ 部署失败，请查看 /var/log/easynode-install.log${RESET}"
@@ -2024,7 +2033,11 @@ if [ "$NO_PANEL" -eq 0 ] && [ -r /dev/tty ] && [ -w /dev/tty ] && [ "$VERBOSE" -
 fi
 
 if [ "$VERIFY_OK" -eq 1 ]; then
-    echo -e "${GREEN}部署完成。${RESET}输入 ${GREEN}easynode${RESET} 打开面板，选 1 复制节点链接。"
+    if [ "$NO_PANEL" -eq 1 ]; then
+        echo -e "  ${GREEN}✓ 部署完成，链路校验通过${RESET}"
+    else
+        echo -e "${GREEN}部署完成。${RESET}输入 ${GREEN}easynode${RESET} 打开面板。"
+    fi
 else
     echo -e "${YELLOW}部署完成，但链路校验未通过${RESET}"
     echo "可能原因：Cloudflare 临时隧道仍在建立中，或本机出站网络受限。"
