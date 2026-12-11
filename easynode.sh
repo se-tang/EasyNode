@@ -50,6 +50,7 @@ fi
 BASE_DIR="/etc/easynode"
 INSTALL_LOG="/var/log/easynode-install.log"
 VERIFY_OK=0
+DID_HEAVY_IO=0
 
 # SSH 断开保护：忽略挂断信号（SIGHUP），防止 SSH 断线导致脚本中断
 trap '' HUP
@@ -318,6 +319,8 @@ fi
 #############################################
 
 breathe(){
+[ "${DID_HEAVY_IO:-0}" -eq 1 ] || return 0
+DID_HEAVY_IO=0
 sync
 { echo 3 > /proc/sys/vm/drop_caches; } 2>/dev/null || true
 sleep 1
@@ -339,6 +342,7 @@ if [ -z "$NEED" ]; then
 fi
 
 echo "  安装依赖:${NEED}..."
+DID_HEAVY_IO=1
 case $PKG in
 apt)
     export DEBIAN_FRONTEND=noninteractive
@@ -394,6 +398,7 @@ arm64)
 esac
 
 echo "  下载 Xray..."
+DID_HEAVY_IO=1
 curl -fsSL --retry 5 --connect-timeout 15 "$URL" -o "$TMP"
 
 if ! unzip -p "$TMP" xray 2>/dev/null | dd of=/usr/local/bin/xray bs=1M oflag=direct 2>/dev/null; then
@@ -616,6 +621,7 @@ arm64)
 esac
 
 echo "  下载 cloudflared..."
+DID_HEAVY_IO=1
 curl -fsSL --retry 5 --connect-timeout 15 "$URL" -o "/usr/local/bin/cloudflared"
 chmod +x /usr/local/bin/cloudflared
 
@@ -710,7 +716,7 @@ fi
 get_tunnel_domain(){
 unset DOMAIN
 
-for i in {1..12}
+for i in $(seq 1 30)
 do
 if [ "$INIT" = "openrc" ]; then
     DOMAIN=$(grep -oE "https://[-a-zA-Z0-9]+\.trycloudflare\.com" /var/log/easynode-cloudflared.log 2>/dev/null | tail -n1)
@@ -722,7 +728,7 @@ if [ -n "$DOMAIN" ]; then
     break
 fi
 
-sleep 5
+sleep 1
 done
 
 if [ -z "$DOMAIN" ]; then
@@ -767,15 +773,27 @@ chmod 600 "$BASE_DIR/tunnel.domain"
 verify_tunnel(){
 echo "[6/6] 端到端链路校验"
 
-CODE=""
+source "$BASE_DIR/info"
+LOCAL_CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:$PORT/" 2>/dev/null || true)
 VERIFY_OK=0
+if [ "$LOCAL_CODE" != "404" ]; then
+    echo -e "  ${YELLOW}! Xray 本地端口未应答${RESET}"
+    return 0
+fi
+
+CODE=""
 for i in 1 2 3; do
-    CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "https://$DOMAIN/" 2>/dev/null || true)
+    CODE=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 "https://$DOMAIN/" 2>/dev/null || true)
     if [ "$CODE" = "404" ]; then
         VERIFY_OK=1
         break
     fi
-    [ "$i" -lt 3 ] && sleep 5
+    if [ "$i" -eq 3 ]; then
+        CODE=$(curl -4 -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 "https://$DOMAIN/" 2>/dev/null || true)
+        [ "$CODE" = "404" ] && VERIFY_OK=1
+    else
+        sleep 2
+    fi
 done
 
 if [ "$VERIFY_OK" -eq 1 ]; then
@@ -1909,13 +1927,20 @@ echo -e "  ${GREEN}✓ 终端面板已安装 (/usr/local/bin/easynode)${RESET}"
 # 主流程
 #############################################
 
+step_prog(){
+    [ "$VERBOSE" -eq 0 ] || return 0
+    if [ -t 3 ]; then
+        printf '\r\033[K  正在部署: %s' "$1" >&3
+    fi
+}
+
 main(){
 check_root
 exec 3>&1
 if [ "$VERBOSE" -eq 0 ]; then
     : > "$INSTALL_LOG" 2>/dev/null || INSTALL_LOG="/tmp/easynode-install.log"
     exec 1>>"$INSTALL_LOG"
-    trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo >&3; echo -e "${RED}✗ 部署中断（详情见 ${INSTALL_LOG}，或加 --verbose 重跑）${RESET}" >&3; fi' EXIT
+    trap 'rc=$?; if [ "$rc" -ne 0 ]; then printf "\r\033[K" >&3; echo -e "${RED}✗ 部署中断（详情见 ${INSTALL_LOG}，或加 --verbose 重跑）${RESET}" >&3; fi' EXIT
 else
     show_logo
 fi
@@ -1931,37 +1956,39 @@ fi
 
 echo -e "环境: ${GREEN}${PRETTY_NAME}${RESET} | ${ARCH_NAME} | ${INIT}"
 
+step_prog "检查环境与依赖..."
 ensure_swap
 install_dependencies
 breathe
 prepare_directory
-[ "$VERBOSE" -eq 0 ] && printf "  ${GREEN}✓${RESET} 环境" >&3
 
+step_prog "配置 Xray..."
 install_xray
 breathe
 generate_xray_config
 create_service
-[ "$VERBOSE" -eq 0 ] && printf "  ${GREEN}✓${RESET} Xray" >&3
 
+step_prog "建立 Cloudflare 隧道..."
 install_cloudflared
 breathe
 create_cloudflared_service
 get_tunnel_domain
 generate_node
-[ "$VERBOSE" -eq 0 ] && printf "  ${GREEN}✓${RESET} 隧道" >&3
 
+step_prog "安装守护与面板..."
 install_watchdog
 install_health_guard
 install_opt_node
 install_panel
-[ "$VERBOSE" -eq 0 ] && printf "  ${GREEN}✓${RESET} 自愈守护" >&3
 
+step_prog "校验链路..."
 verify_tunnel
 if [ "$VERBOSE" -eq 0 ]; then
+    [ -t 3 ] && printf '\r\033[K' >&3
     if [ "$VERIFY_OK" -eq 1 ]; then
-        printf "  ${GREEN}✓${RESET} 链路校验\n" >&3
+        printf "  ${GREEN}✓${RESET} 环境  ${GREEN}✓${RESET} Xray  ${GREEN}✓${RESET} 隧道  ${GREEN}✓${RESET} 自愈守护  ${GREEN}✓${RESET} 链路校验\n" >&3
     else
-        printf "  ${YELLOW}!${RESET} 链路校验\n" >&3
+        printf "  ${GREEN}✓${RESET} 环境  ${GREEN}✓${RESET} Xray  ${GREEN}✓${RESET} 隧道  ${GREEN}✓${RESET} 自愈守护  ${YELLOW}!${RESET} 链路校验\n" >&3
     fi
     trap - EXIT
     exec 1>&3 3>&-
