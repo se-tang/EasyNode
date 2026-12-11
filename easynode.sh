@@ -4,7 +4,7 @@
 # EasyNode
 # VPS 一键节点部署工具
 #
-# Version: 1.3.3 (域名持久化 + 内存挡位自适应 + 健康守护自愈 + 优选节点同步版)
+# Version: 1.4.0 (终端交互面板 ea + 64MB 小内存优化 + 自愈与优选同步正式版)
 #################################################
 
 set -e
@@ -15,7 +15,7 @@ if [ -z "${BASH_VERSION:-}" ]; then
     exit 1
 fi
 
-VERSION="1.3.3"
+VERSION="1.4.0"
 VERBOSE=0
 NO_PANEL=0
 ACTION_ARG=""
@@ -1434,7 +1434,7 @@ cat > /usr/local/bin/ea <<'PEOF'
 set -u
 
 BASE_DIR="/etc/easynode"
-VERSION="1.3.3"
+VERSION="1.4.0"
 BOX_W=62
 
 # 颜色：仅绿/黄/红；非终端或 NO_COLOR 时关闭
@@ -1962,7 +1962,7 @@ page_deploy(){
     local direct_link opt_link
     echo
     echo "  [部署 / 更新节点]"
-    if curl -fsSL "https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh?$(date +%s)" | bash -s -- deploy --no-panel; then
+    if curl -fsSL "https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh" | bash -s -- deploy --no-panel; then
         direct_link=$(cat "$BASE_DIR/node.txt" 2>/dev/null || true)
         opt_link=$(cat "$BASE_DIR/node-opt.txt" 2>/dev/null || true)
         if [ -n "$direct_link" ]; then
@@ -1989,7 +1989,7 @@ page_uninstall(){
     read -r ans || exit 0
     case "$ans" in
         y|Y|yes|YES)
-            curl -fsSL "https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh?$(date +%s)" | bash -s -- uninstall
+            curl -fsSL "https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh" | bash -s -- uninstall
             exit 0
             ;;
         *)
