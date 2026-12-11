@@ -17,13 +17,15 @@
 
 ## 🚀 快速开始
 
-以 `root` 执行（Alpine 需先 `apk add bash`）：
+以 `root` 执行（Alpine 需先 `apk add bash`），首次运行会自动安装并打开交互式终端面板：
 
 ```bash
-# 首次运行：安装并直接打开交互式终端面板（自动注册快捷指令 ea）
 curl -fsSL https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh | bash
+```
 
-# 日常管理：随时输入 ea 唤出面板
+日常管理直接输入快捷指令即可随时唤出面板：
+
+```bash
 ea
 ```
 
