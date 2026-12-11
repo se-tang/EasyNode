@@ -797,12 +797,11 @@ for i in 1 2 3 4 5 6 7 8; do
         VERIFY_OK=1
         break
     fi
-    if [ $((i % 2)) -eq 0 ]; then
-        CODE=$(curl -4 -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 4 "https://$DOMAIN/" 2>/dev/null || true)
-        if [ "$CODE" = "404" ]; then
-            VERIFY_OK=1
-            break
-        fi
+    # 绕过本机 DNS 负缓存 / 新域名传播延迟，直连 CF 边缘节点校验端到端链路
+    CODE=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 4 --resolve "$DOMAIN:443:104.16.132.229" "https://$DOMAIN/" 2>/dev/null || true)
+    if [ "$CODE" = "404" ]; then
+        VERIFY_OK=1
+        break
     fi
     [ "$i" -lt 8 ] && sleep 2
 done
@@ -1118,6 +1117,8 @@ probe_dom(){
     for i in 1 2 3; do
         c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 "https://$d/" 2>/dev/null || true)
         [ "$c" = "404" ] && return 0
+        c=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 --resolve "$d:443:104.16.132.229" "https://$d/" 2>/dev/null || true)
+        [ "$c" = "404" ] && return 0
         sleep 3
     done
     return 1
@@ -1389,11 +1390,13 @@ BOX_W=62
 # 颜色：仅绿/黄/红；非终端或 NO_COLOR 时关闭
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
     GREEN=$'\033[32m'
+    BGREEN=$'\033[1;32m'
     YELLOW=$'\033[33m'
     RED=$'\033[31m'
     RESET=$'\033[0m'
 else
     GREEN=""
+    BGREEN=""
     YELLOW=""
     RED=""
     RESET=""
@@ -1883,18 +1886,21 @@ page_deploy(){
         opt_link=$(cat "$BASE_DIR/node-opt.txt" 2>/dev/null || true)
         if [ -n "$direct_link" ]; then
             echo
-            echo "  直连节点:"
-            echo "  $direct_link"
+            echo -e "  ${BGREEN}直连节点:${RESET}"
+            echo -e "  ${BGREEN}${direct_link}${RESET}"
         fi
         if [ -n "$opt_link" ]; then
             echo
-            echo "  优选节点:"
-            echo "  $opt_link"
+            echo -e "  ${BGREEN}优选节点:${RESET}"
+            echo -e "  ${BGREEN}${opt_link}${RESET}"
         fi
     else
         echo -e "  ${RED}✗ 部署失败，请查看 /var/log/easynode-install.log${RESET}"
     fi
     pause_back
+    if [ -x /usr/local/bin/easynode ] && [ -r /dev/tty ]; then
+        exec /usr/local/bin/easynode </dev/tty
+    fi
 }
 
 page_uninstall(){
