@@ -4,7 +4,7 @@
 # EasyNode
 # VPS 一键节点部署工具
 #
-# Version: 1.3.2 (域名持久化 + 内存挡位自适应 + 健康守护自愈版)
+# Version: 1.3.3 (域名持久化 + 内存挡位自适应 + 健康守护自愈 + 优选节点同步版)
 #################################################
 
 set -e
@@ -15,7 +15,7 @@ if [ -z "${BASH_VERSION:-}" ]; then
     exit 1
 fi
 
-VERSION="1.3.2"
+VERSION="1.3.3"
 
 
 #############################################
@@ -915,28 +915,23 @@ if [ -f "$CF_LOG" ]; then
     fi
 fi
 
-# 取当前域名：优先读持久化文件，其次才查日志。
-#
-# 为什么不能只靠日志：本机这类 podman 负载重的机器，journald 大约每 2 小时
-# 就轮转一次（SystemMaxUse=200M、单文件 40M），而 cloudflared 的域名横幅
-# 只在启动时打一次 —— 隧道跑几十小时后那行会被轮转掉，
-# `journalctl -u easynode-cloudflared | grep trycloudflare` 就会返回空。
-# 2026-10-13 的健康守护事故正是由此引发（误判隧道已死并重启 cloudflared，
-# 导致域名变化、客户端 SNI 失效）。所以域名必须落在独立文件里。
-DOMAIN=$(cat "$DOMAIN_FILE" 2>/dev/null || true)
+# 取当前域名：优先查最新日志（确保能感知 cloudflared 重启后的新域名），
+# 仅当日志被轮转找不到域名时，才回退读持久化文件 tunnel.domain。
+DOMAIN=""
+if command -v journalctl >/dev/null 2>&1; then
+    DOMAIN=$(journalctl -u easynode-cloudflared -n 500 --no-pager 2>/dev/null | grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' | tail -n1 || true)
+fi
+if [ -z "$DOMAIN" ] && [ -f "$CF_LOG" ]; then
+    DOMAIN=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' "$CF_LOG" 2>/dev/null | tail -n1 || true)
+fi
 if [ -z "$DOMAIN" ]; then
-    if command -v journalctl >/dev/null 2>&1; then
-        DOMAIN=$(journalctl -u easynode-cloudflared -n 500 --no-pager 2>/dev/null | grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' | tail -n1)
-    fi
-    if [ -z "$DOMAIN" ] && [ -f "$CF_LOG" ]; then
-        DOMAIN=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' "$CF_LOG" 2>/dev/null | tail -n1)
-    fi
+    DOMAIN=$(cat "$DOMAIN_FILE" 2>/dev/null || true)
 fi
 [ -n "$DOMAIN" ] || exit 0
 DOMAIN=${DOMAIN#https://}
 # 补写域名文件（幂等）
 umask 077
-printf '%s\n' "$DOMAIN" > "$DOMAIN_FILE" 2>/dev/null || true
+printf '%s\n' "$DOMAIN" > "$DOMAIN_FILE.tmp" 2>/dev/null && mv -f "$DOMAIN_FILE.tmp" "$DOMAIN_FILE" 2>/dev/null || true
 chmod 600 "$DOMAIN_FILE" 2>/dev/null || true
 
 # 域名没变 → 静默退出
@@ -956,6 +951,7 @@ NODE="vless://$UUID@$DOMAIN:443?encryption=none&security=tls&type=ws&host=$DOMAI
 umask 077
 printf '%s\n' "$NODE" > "$NODE_FILE.tmp" 2>/dev/null && mv -f "$NODE_FILE.tmp" "$NODE_FILE" || exit 0
 printf 'domain=%s\nupdated=%s\n' "$DOMAIN" "$(date '+%Y-%m-%d %H:%M:%S')" > "$META_FILE.tmp" 2>/dev/null && mv -f "$META_FILE.tmp" "$META_FILE"
+[ -x /usr/local/bin/easynode-opt-node ] && /usr/local/bin/easynode-opt-node >/dev/null 2>&1 || true
 
 exit 0
 WEOF
@@ -1066,11 +1062,32 @@ DOMAIN_FILE=$BASE/tunnel.domain
 [ -f "$INFO" ] || exit 0
 
 log(){ echo "easynode-health: $*"; }
-restart_unit(){ systemctl restart "$1" >/dev/null 2>&1 || true; }
+if command -v systemctl >/dev/null 2>&1; then
+    H_INIT="systemd"
+elif command -v rc-service >/dev/null 2>&1; then
+    H_INIT="openrc"
+else
+    H_INIT="none"
+fi
+
+restart_unit(){
+    if [ "$H_INIT" = "systemd" ]; then
+        systemctl restart "$1" >/dev/null 2>&1 || true
+    elif [ "$H_INIT" = "openrc" ]; then
+        rc-service "$1" restart >/dev/null 2>&1 || true
+    fi
+}
 
 write_status(){
     # $1=ok/fail  $2=domain  $3=xray_ok  $4=action
     local st="$1" dom="${2:-}" xo="${3:-0}" act="${4:-none}"
+    local xr_rst=0 cf_rst=0 xr_mem=0 cf_mem=0
+    if [ "$H_INIT" = "systemd" ]; then
+        xr_rst=$(systemctl show easynode-xray -p NRestarts --value 2>/dev/null || echo 0)
+        cf_rst=$(systemctl show easynode-cloudflared -p NRestarts --value 2>/dev/null || echo 0)
+        xr_mem=$(cat /sys/fs/cgroup/system.slice/easynode-xray.service/memory.peak 2>/dev/null || echo 0)
+        cf_mem=$(cat /sys/fs/cgroup/system.slice/easynode-cloudflared.service/memory.peak 2>/dev/null || echo 0)
+    fi
     umask 077
     # 注意：分隔符不能叫 EOF —— 本段整体处在外层 <<'HEOF' 里，
     # 内层若用 EOF 会让 bash 提前结束外层 heredoc，整个脚本语法崩掉。
@@ -1081,10 +1098,10 @@ write_status(){
   "domain": "$dom",
   "xray_local_ok": $xo,
   "action": "$act",
-  "xray_restarts": $(systemctl show easynode-xray -p NRestarts --value 2>/dev/null || echo 0),
-  "cloudflared_restarts": $(systemctl show easynode-cloudflared -p NRestarts --value 2>/dev/null || echo 0),
-  "xray_mem_peak": $(cat /sys/fs/cgroup/system.slice/easynode-xray.service/memory.peak 2>/dev/null || echo 0),
-  "cloudflared_mem_peak": $(cat /sys/fs/cgroup/system.slice/easynode-cloudflared.service/memory.peak 2>/dev/null || echo 0)
+  "xray_restarts": ${xr_rst:-0},
+  "cloudflared_restarts": ${cf_rst:-0},
+  "xray_mem_peak": ${xr_mem:-0},
+  "cloudflared_mem_peak": ${cf_mem:-0}
 }
 JSONEOF
     mv -f "$STATUS.tmp" "$STATUS" 2>/dev/null || true
@@ -1117,18 +1134,29 @@ if [ "$xray_ok" != 1 ]; then
     [ "$xray_ok" = 1 ] && log "xray 已恢复" || log "xray 重启后仍未应答"
 fi
 
-# ---- 2. 取当前隧道域名：优先持久化文件，其次才查日志 ----
-# 关键：日志会被 journald 轮转掉（本机约 2 小时一次），只靠日志拿域名会拿到空值，
-# 进而误判"隧道已死"。域名文件不会轮转。
-get_dom(){
-    local d=""
-    d=$(cat "$DOMAIN_FILE" 2>/dev/null || true)
-    if [ -z "$d" ] && command -v journalctl >/dev/null 2>&1; then
-        d=$(journalctl -u easynode-cloudflared -n 500 --no-pager 2>/dev/null \
-            | grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' | tail -n1)
+# ---- 2. 取当前隧道域名：优先查最新日志，日志轮转找不到时才回退持久化文件 ----
+get_dom_from_log(){
+    local since="${1:-}" d=""
+    if [ "$H_INIT" = "systemd" ] && command -v journalctl >/dev/null 2>&1; then
+        if [ -n "$since" ]; then
+            d=$(journalctl -u easynode-cloudflared --since "$since" -n 200 --no-pager 2>/dev/null \
+                | grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' | tail -n1 || true)
+        else
+            d=$(journalctl -u easynode-cloudflared -n 500 --no-pager 2>/dev/null \
+                | grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' | tail -n1 || true)
+        fi
     fi
     if [ -z "$d" ] && [ -f /var/log/easynode-cloudflared.log ]; then
-        d=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' /var/log/easynode-cloudflared.log 2>/dev/null | tail -n1)
+        d=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' /var/log/easynode-cloudflared.log 2>/dev/null | tail -n1 || true)
+    fi
+    echo "${d#https://}"
+}
+
+get_dom(){
+    local d=""
+    d=$(get_dom_from_log)
+    if [ -z "$d" ]; then
+        d=$(cat "$DOMAIN_FILE" 2>/dev/null || true)
     fi
     echo "${d#https://}"
 }
@@ -1151,25 +1179,38 @@ DOM=$(get_dom)
 # 注意：拿不到域名 ≠ 隧道坏了。只有"探测确实失败"或"连候选域名都没有"才重启。
 if [ -n "$DOM" ] && probe_dom "$DOM"; then
     umask 077
-    printf '%s\n' "$DOM" > "$DOMAIN_FILE" 2>/dev/null || true
+    printf '%s\n' "$DOM" > "$DOMAIN_FILE.tmp" 2>/dev/null && mv -f "$DOMAIN_FILE.tmp" "$DOMAIN_FILE" 2>/dev/null || true
     chmod 600 "$DOMAIN_FILE" 2>/dev/null || true
 else
+    OLD_DEAD_DOM="$DOM"
     if [ -n "$DOM" ]; then
         log "隧道不可用（https://$DOM/ 探测失败），重启 easynode-cloudflared"
     else
         log "无法确认隧道域名（日志可能已轮转、域名文件缺失），重启 easynode-cloudflared 以取得域名"
     fi
+    RESTART_AT=$(date +"%Y-%m-%d %H:%M:%S")
+    # OpenRC 重启前清空旧日志，避免轮询时误抓到重启前的旧域名
+    [ "$H_INIT" = "openrc" ] && [ -f /var/log/easynode-cloudflared.log ] && : > /var/log/easynode-cloudflared.log 2>/dev/null || true
     restart_unit easynode-cloudflared
     ACTION="restart-cloudflared"
-    sleep 20
-    DOM=$(get_dom)
+    DOM=""
+    for i in 1 2 3 4 5 6; do
+        sleep 5
+        CAND=$(get_dom_from_log "$RESTART_AT")
+        if [ -n "$CAND" ] && [ "$CAND" != "$OLD_DEAD_DOM" ]; then
+            DOM="$CAND"
+            break
+        fi
+    done
+    # 极端情况下兜底再取一次日志最新值
+    [ -n "$DOM" ] || DOM=$(get_dom_from_log "$RESTART_AT")
 fi
 
 [ -n "$DOM" ] || { log "仍无法取得隧道域名"; write_status fail "" "$xray_ok" "$ACTION"; exit 1; }
 
 # 记录权威域名
 umask 077
-printf '%s\n' "$DOM" > "$DOMAIN_FILE" 2>/dev/null || true
+printf '%s\n' "$DOM" > "$DOMAIN_FILE.tmp" 2>/dev/null && mv -f "$DOMAIN_FILE.tmp" "$DOMAIN_FILE" 2>/dev/null || true
 chmod 600 "$DOMAIN_FILE" 2>/dev/null || true
 
 # ---- 4. 同步 node.txt（只换域名，UUID/PORT/WS_PATH 复用）----
@@ -1180,6 +1221,7 @@ if [ "$OLD" != "$DOM" ]; then
     umask 077
     printf '%s\n' "$NODE" > "$NODE_FILE.tmp" 2>/dev/null && mv -f "$NODE_FILE.tmp" "$NODE_FILE"
     printf 'domain=%s\nupdated=%s\n' "$DOM" "$(date '+%Y-%m-%d %H:%M:%S')" > "$BASE/tunnel.meta.tmp" 2>/dev/null && mv -f "$BASE/tunnel.meta.tmp" "$BASE/tunnel.meta"
+    [ -x /usr/local/bin/easynode-opt-node ] && /usr/local/bin/easynode-opt-node >/dev/null 2>&1 || true
     log "隧道域名变化: $OLD -> $DOM，已更新 node.txt（客户端重新导入一次即可）"
     [ "$ACTION" = "none" ] && ACTION="sync-domain"
 fi
@@ -1264,6 +1306,127 @@ echo -e "  状态文件: ${YELLOW}${BASE_DIR}/health.json${RESET}"
 
 
 #############################################
+# 安装优选域名节点生成器（easynode-opt-node）
+#############################################
+
+install_opt_node(){
+echo
+echo "安装优选节点生成器（easynode-opt-node）"
+
+cat > /usr/local/bin/easynode-opt-node <<'OEOF'
+#!/bin/bash
+set -u
+BASE=/etc/easynode
+INFO=$BASE/info
+NODE=$BASE/node.txt
+DOMAIN_FILE=$BASE/tunnel.domain
+OUT=$BASE/node-opt.txt
+
+DEF_OPT="cf.090227.xyz"
+[ -f "$BASE/opt-domain" ] && DEF_OPT=$(tr -d ' \t\r\n' < "$BASE/opt-domain" 2>/dev/null || echo "$DEF_OPT")
+[ -n "$DEF_OPT" ] || DEF_OPT="cf.090227.xyz"
+OPT="${1:-${OPT_DOMAIN:-$DEF_OPT}}"
+OPT=$(printf '%s' "$OPT" | tr -d ' \t\r\n')
+[ -n "$OPT" ] || { echo "需要指定优选域名" >&2; exit 1; }
+
+[ -f "$INFO" ] || { echo "未部署（缺 $INFO）" >&2; exit 1; }
+. "$INFO"
+[ -n "${UUID:-}" ] && [ -n "${WS_PATH:-}" ] || { echo "info 配置不完整" >&2; exit 1; }
+
+TUNNEL=""
+if [ -f "$DOMAIN_FILE" ]; then
+    TUNNEL=$(tr -d ' \t\r\n' < "$DOMAIN_FILE" 2>/dev/null || true)
+    TUNNEL=${TUNNEL#https://}
+fi
+if [ -z "$TUNNEL" ] && [ -f "$NODE" ]; then
+    TUNNEL=$(sed -n 's|^vless://[^@]*@\([^:]*\):.*|\1|p' "$NODE" 2>/dev/null | tr -d ' \t\r\n')
+fi
+[ -n "$TUNNEL" ] || { echo "无法获取隧道域名（缺 tunnel.domain / node.txt）" >&2; exit 1; }
+
+OPT_HOST="$OPT"
+case "$OPT_HOST" in
+    \[*\]) ;;
+    *:*)   OPT_HOST="[$OPT_HOST]" ;;
+esac
+
+umask 077
+if [ -n "${1:-}" ] || [ -n "${OPT_DOMAIN:-}" ] || [ ! -f "$BASE/opt-domain" ]; then
+    printf '%s\n' "$OPT" > "$BASE/opt-domain.tmp" && mv -f "$BASE/opt-domain.tmp" "$BASE/opt-domain"
+fi
+
+LINE="vless://${UUID}@${OPT_HOST}:443?encryption=none&security=tls&sni=${TUNNEL}&type=ws&host=${TUNNEL}&path=%2F${WS_PATH}#EasyNode-CF"
+
+printf '%s\n' "$LINE" > "$OUT.tmp" && mv -f "$OUT.tmp" "$OUT"
+chmod 600 "$OUT"
+
+printf 'tunnel=%s\nopt=%s\nupdated=%s\n' "$TUNNEL" "$OPT" "$(date '+%Y-%m-%d %H:%M:%S')" > "$BASE/opt-meta.tmp" && mv -f "$BASE/opt-meta.tmp" "$BASE/opt-meta"
+
+echo "$LINE"
+OEOF
+chmod 700 /usr/local/bin/easynode-opt-node
+
+/usr/local/bin/easynode-opt-node >/dev/null 2>&1 || true
+
+if [ "$INIT" = "openrc" ]; then
+cat > /usr/local/bin/easynode-opt-node-loop <<'LEOF'
+#!/bin/sh
+while true; do
+    /usr/local/bin/easynode-opt-node >/dev/null 2>&1 || true
+    sleep 300
+done
+LEOF
+    chmod 700 /usr/local/bin/easynode-opt-node-loop
+
+cat >/etc/init.d/easynode-opt-node <<'EOF'
+#!/sbin/openrc-run
+name="easynode-opt-node"
+description="EasyNode Optimized Node Sync"
+supervisor="supervise-daemon"
+command="/usr/local/bin/easynode-opt-node-loop"
+pidfile="/run/easynode-opt-node.pid"
+EOF
+    chmod +x /etc/init.d/easynode-opt-node
+
+    if rc-update add easynode-opt-node default >/dev/null 2>&1 && rc-service easynode-opt-node restart >/dev/null 2>&1; then
+        echo -e "${GREEN}优选节点同步已启用（常驻循环每 5 分钟刷新 node-opt.txt）${RESET}"
+    else
+        echo -e "${YELLOW}⚠️ 优选节点同步服务启动失败，可手动执行 /usr/local/bin/easynode-opt-node${RESET}"
+    fi
+else
+cat >/etc/systemd/system/easynode-opt-node.service <<'EOF'
+[Unit]
+Description=EasyNode Optimized Node Sync
+After=easynode-cloudflared.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/easynode-opt-node
+EOF
+
+cat >/etc/systemd/system/easynode-opt-node.timer <<'EOF'
+[Unit]
+Description=Refresh EasyNode Optimized Node every 5 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+Unit=easynode-opt-node.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+    systemctl daemon-reload
+    if systemctl enable --now easynode-opt-node.timer >/dev/null 2>&1; then
+        echo -e "${GREEN}优选节点同步已启用（timer 每 5 分钟刷新 node-opt.txt）${RESET}"
+    else
+        echo -e "${YELLOW}⚠️ 优选节点 timer 启用失败，可手动执行 /usr/local/bin/easynode-opt-node${RESET}"
+    fi
+fi
+}
+
+
+#############################################
 # 主流程
 #############################################
 
@@ -1295,6 +1458,7 @@ get_tunnel_domain
 generate_node
 install_watchdog
 install_health_guard
+install_opt_node
 verify_tunnel
 
 echo
@@ -1327,8 +1491,9 @@ echo "- xray: MemoryHigh=$XRAY_MEM_HIGH MemoryMax=$XRAY_MEM_MAX"
 echo "- cloudflared: MemoryHigh=$CF_MEM_HIGH MemoryMax=$CF_MEM_MAX"
 echo
 echo "节点保存:"
-echo "/etc/easynode/node.txt"
-echo "（隧道/机器重启后域名会变，watchdog 会自动更新该文件，客户端重新导入一次即可）"
+echo "- 直连隧道节点: /etc/easynode/node.txt"
+echo "- 优选域名节点: /etc/easynode/node-opt.txt（切换优选域名/IP：/usr/local/bin/easynode-opt-node <优选域名或IP>）"
+echo "（隧道/机器重启后域名会变，watchdog/health 会自动更新上述文件，客户端重新导入一次即可）"
 echo "（只重启 xray 不会换域名；只有 cloudflared 重启才会换域名）"
 echo "===================================="
 }
@@ -1354,10 +1519,16 @@ if [ "$INIT" = "openrc" ]; then
     rc-update del easynode-xray default >/dev/null 2>&1 || true
     rc-update del easynode-cloudflared default >/dev/null 2>&1 || true
     rm -f /etc/init.d/easynode-xray /etc/init.d/easynode-cloudflared
-    # 停掉 watchdog 常驻服务并删除其 init 脚本
+    # 停掉 watchdog / health / opt-node 常驻服务并删除其 init 脚本
     rc-service easynode-watchdog stop >/dev/null 2>&1 || true
     rc-update del easynode-watchdog default >/dev/null 2>&1 || true
     rm -f /etc/init.d/easynode-watchdog
+    rc-service easynode-health stop >/dev/null 2>&1 || true
+    rc-update del easynode-health default >/dev/null 2>&1 || true
+    rm -f /etc/init.d/easynode-health
+    rc-service easynode-opt-node stop >/dev/null 2>&1 || true
+    rc-update del easynode-opt-node default >/dev/null 2>&1 || true
+    rm -f /etc/init.d/easynode-opt-node
     # 清理早期版本用 crond 调度时写入的行（只删自己的，可能有用户自己的任务）
     sed -i '/easynode-watchdog/d' /etc/crontabs/root 2>/dev/null || true
 else
@@ -1366,15 +1537,18 @@ else
     systemctl disable --now easynode-watchdog.timer >/dev/null 2>&1 || true
     # 先停健康守护：否则卸载中途它可能把已停掉的 xray 又拉起来
     systemctl disable --now easynode-health.timer >/dev/null 2>&1 || true
+    systemctl disable --now easynode-opt-node.timer >/dev/null 2>&1 || true
     rm -f /etc/systemd/system/easynode-xray.service /etc/systemd/system/easynode-cloudflared.service
     rm -f /etc/systemd/system/easynode-watchdog.service /etc/systemd/system/easynode-watchdog.timer
     rm -f /etc/systemd/system/easynode-health.service /etc/systemd/system/easynode-health.timer
+    rm -f /etc/systemd/system/easynode-opt-node.service /etc/systemd/system/easynode-opt-node.timer
     systemctl daemon-reload >/dev/null 2>&1 || true
 fi
 
-# 1.5 停掉可能正在执行的 watchdog / health，防止卸载过程中又写一次 node.txt
+# 1.5 停掉可能正在执行的 watchdog / health / opt-node，防止卸载过程中又写一次 node.txt
 pkill -f "easynode-watchdog" >/dev/null 2>&1 || true
 pkill -f "easynode-health"   >/dev/null 2>&1 || true
+pkill -f "easynode-opt-node" >/dev/null 2>&1 || true
 
 # 2. 杀掉残留进程
 pkill -f "/usr/local/bin/xray" >/dev/null 2>&1 || true
@@ -1384,6 +1558,7 @@ pkill -f "/usr/local/bin/cloudflared" >/dev/null 2>&1 || true
 rm -f /usr/local/bin/xray /usr/local/bin/cloudflared
 rm -f /usr/local/bin/easynode-watchdog /usr/local/bin/easynode-watchdog-loop
 rm -f /usr/local/bin/easynode-health /usr/local/bin/easynode-health-loop
+rm -f /usr/local/bin/easynode-opt-node /usr/local/bin/easynode-opt-node-loop
 rm -rf /var/lib/easynode-cloudflared
 rm -f /var/log/easynode-cloudflared.log
 

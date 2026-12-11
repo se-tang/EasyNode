@@ -16,32 +16,52 @@ set -u
 BASE=/etc/easynode
 INFO=$BASE/info
 NODE=$BASE/node.txt
+DOMAIN_FILE=$BASE/tunnel.domain
 OUT=$BASE/node-opt.txt
 
 # 优选域名：参数 > 环境变量 > 记录的上次值 > 默认
 DEF_OPT="cf.090227.xyz"
-[ -f "$BASE/opt-domain" ] && DEF_OPT=$(cat "$BASE/opt-domain" 2>/dev/null || echo "$DEF_OPT")
+[ -f "$BASE/opt-domain" ] && DEF_OPT=$(tr -d ' \t\r\n' < "$BASE/opt-domain" 2>/dev/null || echo "$DEF_OPT")
+[ -n "$DEF_OPT" ] || DEF_OPT="cf.090227.xyz"
 OPT="${1:-${OPT_DOMAIN:-$DEF_OPT}}"
+OPT=$(printf '%s' "$OPT" | tr -d ' \t\r\n')
 [ -n "$OPT" ] || { echo "需要指定优选域名" >&2; exit 1; }
 
 [ -f "$INFO" ] || { echo "未部署（缺 $INFO）" >&2; exit 1; }
-[ -f "$NODE" ] || { echo "未部署（缺 $NODE）" >&2; exit 1; }
 . "$INFO"
+[ -n "${UUID:-}" ] && [ -n "${WS_PATH:-}" ] || { echo "info 配置不完整" >&2; exit 1; }
 
-# 当前隧道域名：直接取自 node.txt（watchdog / health 会持续维护它）
-TUNNEL=$(sed -n 's|^vless://[^@]*@\([^:]*\):.*|\1|p' "$NODE" 2>/dev/null)
-[ -n "$TUNNEL" ] || { echo "无法从 node.txt 解析隧道域名" >&2; exit 1; }
+# 当前隧道域名：优先读权威文件 tunnel.domain，其次从 node.txt 解析
+TUNNEL=""
+if [ -f "$DOMAIN_FILE" ]; then
+    TUNNEL=$(tr -d ' \t\r\n' < "$DOMAIN_FILE" 2>/dev/null || true)
+    TUNNEL=${TUNNEL#https://}
+fi
+if [ -z "$TUNNEL" ] && [ -f "$NODE" ]; then
+    TUNNEL=$(sed -n 's|^vless://[^@]*@\([^:]*\):.*|\1|p' "$NODE" 2>/dev/null | tr -d ' \t\r\n')
+fi
+[ -n "$TUNNEL" ] || { echo "无法获取隧道域名（缺 tunnel.domain / node.txt）" >&2; exit 1; }
+
+# IPv6 字面量若未加方括号则自动补全，避免生成非法 URI
+OPT_HOST="$OPT"
+case "$OPT_HOST" in
+    \[*\]) ;;
+    *:*)   OPT_HOST="[$OPT_HOST]" ;;
+esac
 
 umask 077
-printf '%s\n' "$OPT" > "$BASE/opt-domain"
+# 仅在显式传参、设置 OPT_DOMAIN 或尚未保存过 opt-domain 时持久化
+if [ -n "${1:-}" ] || [ -n "${OPT_DOMAIN:-}" ] || [ ! -f "$BASE/opt-domain" ]; then
+    printf '%s\n' "$OPT" > "$BASE/opt-domain.tmp" && mv -f "$BASE/opt-domain.tmp" "$BASE/opt-domain"
+fi
 
-# 优选域名节点：TCP 连优选域名，SNI/Host 用当前隧道域名
-LINE="vless://${UUID}@${OPT}:443?encryption=none&security=tls&sni=${TUNNEL}&type=ws&host=${TUNNEL}&path=%2F${WS_PATH}#EasyNode-CF"
+# 优选域名节点：TCP 连优选域名/IP，SNI/Host 用当前隧道域名
+LINE="vless://${UUID}@${OPT_HOST}:443?encryption=none&security=tls&sni=${TUNNEL}&type=ws&host=${TUNNEL}&path=%2F${WS_PATH}#EasyNode-CF"
 
-printf '%s\n' "$LINE" > "$OUT"
+printf '%s\n' "$LINE" > "$OUT.tmp" && mv -f "$OUT.tmp" "$OUT"
 chmod 600 "$OUT"
 
 # 同时刷新一个带时间戳的记录，便于对照
-printf 'tunnel=%s\nopt=%s\nupdated=%s\n' "$TUNNEL" "$OPT" "$(date '+%Y-%m-%d %H:%M:%S')" > "$BASE/opt-meta"
+printf 'tunnel=%s\nopt=%s\nupdated=%s\n' "$TUNNEL" "$OPT" "$(date '+%Y-%m-%d %H:%M:%S')" > "$BASE/opt-meta.tmp" && mv -f "$BASE/opt-meta.tmp" "$BASE/opt-meta"
 
 echo "$LINE"
