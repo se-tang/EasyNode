@@ -131,10 +131,7 @@ select_mem_tier(){
         ;;
     esac
 
-    # 实测值一定比商家标称小（内核镜像/保留内存/固件占用），提示一下避免误会
-    echo -e "内存挡位: ${GREEN}${MEM_TIER}${RESET}（进程可见 ${MEM_TOTAL}MB，通常略低于商家标称）"
-    echo -e "  xray        GOMEMLIMIT=${XRAY_GOMEMLIMIT} MemoryHigh=${XRAY_MEM_HIGH} MemoryMax=${XRAY_MEM_MAX}"
-    echo -e "  cloudflared GOMEMLIMIT=${CF_GOMEMLIMIT} MemoryHigh=${CF_MEM_HIGH} MemoryMax=${CF_MEM_MAX}"
+    echo -e "  挡位: ${GREEN}${MEM_TIER}${RESET}（可见 ${MEM_TOTAL}MB | xray ${XRAY_MEM_HIGH}/${XRAY_MEM_MAX} | cf ${CF_MEM_HIGH}/${CF_MEM_MAX}）"
 }
 
 
@@ -143,15 +140,8 @@ select_mem_tier(){
 #############################################
 
 show_logo(){
-clear 2>/dev/null || true
-echo "
-====================================
-        EasyNode v${VERSION}
-
-   VPS 一键节点部署工具
-
-====================================
-"
+echo -e "${GREEN}EasyNode v${VERSION}${RESET} — NAT VPS 一键节点部署"
+echo "----------------------------------------"
 }
 
 
@@ -172,12 +162,8 @@ fi
 #############################################
 
 detect_os(){
-echo
-echo "正在检测系统..."
-echo
-
 if [ ! -f /etc/os-release ]; then
-    echo "无法识别系统"
+    echo -e "${RED}无法识别系统${RESET}"
     exit 1
 fi
 
@@ -185,8 +171,6 @@ source /etc/os-release
 
 OS=$ID
 VERSION_ID=$VERSION_ID
-
-echo -e "系统: ${GREEN}$PRETTY_NAME${RESET}"
 
 case $OS in
 debian|ubuntu)
@@ -196,9 +180,7 @@ alpine)
     PKG="apk"
     ;;
 *)
-    echo
-    echo "暂不支持系统:"
-    echo "$PRETTY_NAME"
+    echo -e "${RED}暂不支持系统: $PRETTY_NAME${RESET}"
     exit 1
     ;;
 esac
@@ -210,8 +192,6 @@ esac
 #############################################
 
 detect_arch(){
-echo
-echo "检测CPU架构..."
 ARCH=$(uname -m)
 
 case $ARCH in
@@ -222,14 +202,10 @@ aarch64)
     ARCH_NAME="arm64"
     ;;
 *)
-    echo
-    echo "暂不支持架构:"
-    echo "$ARCH"
+    echo -e "${RED}暂不支持架构: $ARCH${RESET}"
     exit 1
     ;;
 esac
-
-echo -e "架构: ${GREEN}$ARCH_NAME${RESET}"
 }
 
 
@@ -245,7 +221,6 @@ detect_init(){
     else
         INIT="none"
     fi
-    echo -e "服务管理: ${GREEN}${INIT}${RESET}"
 }
 
 
@@ -254,8 +229,7 @@ detect_init(){
 #############################################
 
 ensure_swap(){
-echo
-echo "[0/6] 检查内存和 swap"
+echo "[1/6] 检查内存、Swap 与依赖"
 
 # 兼容 busybox 的 free（alpine 无 -m 输出 Mem:/Swap: 行）
 MEM_TOTAL=$(free -m 2>/dev/null | awk '/^Mem:/ {print $2}')
@@ -266,17 +240,12 @@ SWAP_TOTAL=$(free -m 2>/dev/null | awk '/^Swap:/ {print $2}')
 # busybox 变体的 free 可能没有 Swap 行，不兜底的话下面的 -lt 比较会报 test 语法错
 [ -z "$SWAP_TOTAL" ] && SWAP_TOTAL=0
 
-echo -e "内存: ${YELLOW}${MEM_TOTAL}MB${RESET}，Swap: ${YELLOW}${SWAP_TOTAL}MB${RESET}"
-
 # 按实测内存落挡，并由挡位决定 xray / cloudflared 的内存限制（供 [4/6][5/6] 使用）
 select_mem_tier
 
 # 小内存（<=512MB）且 swap 不足（<256MB）→ 尝试创建 swap 防 OOM
 if [ "$MEM_TOTAL" -le 512 ] && [ "$SWAP_TOTAL" -lt 256 ]; then
-    echo -e "${YELLOW}⚠️ 检测到小内存机器，尝试创建 swap...${RESET}"
-
     # 先探测 swapon 是否可用（容器常禁 swapon：Operation not permitted）
-    # 用 1MB 小文件测试，避免先写大文件再失败、还触发 OOM
     dd if=/dev/zero of=/tmp/.swaptest bs=1M count=1 oflag=direct 2>/dev/null
     chmod 600 /tmp/.swaptest 2>/dev/null
     mkswap /tmp/.swaptest >/dev/null 2>&1
@@ -285,14 +254,13 @@ if [ "$MEM_TOTAL" -le 512 ] && [ "$SWAP_TOTAL" -lt 256 ]; then
         rm -f /tmp/.swaptest
     else
         rm -f /tmp/.swaptest
-        echo -e "${YELLOW}⚠️ 此环境禁止 swapon（容器限制），跳过 swap，改用精简安装避免 OOM${RESET}"
+        echo -e "  ${YELLOW}⚠️ 容器禁止 swapon，跳过 swap${RESET}"
         return
     fi
 
     FREE_DISK=$(df -m / 2>/dev/null | awk 'NR==2 {print $4}')
     [ -z "$FREE_DISK" ] && FREE_DISK=1024
 
-    # 按内存动态定 swap 大小：小内存用大 swap 兜底（测速/突发流量会瞬间拉高内存）
     if [ "$MEM_TOTAL" -lt 96 ]; then
         SWAP_SIZE=256
     elif [ "$FREE_DISK" -lt 1024 ]; then
@@ -301,18 +269,15 @@ if [ "$MEM_TOTAL" -le 512 ] && [ "$SWAP_TOTAL" -lt 256 ]; then
         SWAP_SIZE=512
     fi
 
-    # 磁盘封顶：可用磁盘连 "swap + 200MB 余量" 都不够就降档/放弃（根分区顶满比 OOM 更难收拾）
     if [ "$FREE_DISK" -lt $((SWAP_SIZE + 200)) ]; then
         if [ "$SWAP_SIZE" -eq 512 ] && [ "$FREE_DISK" -ge 456 ]; then
             SWAP_SIZE=256
         else
-            echo -e "${YELLOW}⚠️ 可用磁盘不足（${FREE_DISK}MB 可用），跳过 swap${RESET}"
+            echo -e "  ${YELLOW}⚠️ 可用磁盘不足（${FREE_DISK}MB），跳过 swap${RESET}"
             return
         fi
     fi
 
-    # dd 用 oflag=direct 绕过 page cache（64MB 小内存下普通 dd 会撑爆缓存导致 OOM 断 SSH）
-    echo "创建 ${SWAP_SIZE}MB swap 文件..."
     dd if=/dev/zero of=/swapfile bs=1M count=$SWAP_SIZE oflag=direct 2>/dev/null || \
         dd if=/dev/zero of=/swapfile bs=1M count=$SWAP_SIZE conv=fdatasync 2>/dev/null
 
@@ -321,13 +286,11 @@ if [ "$MEM_TOTAL" -le 512 ] && [ "$SWAP_TOTAL" -lt 256 ]; then
 
     if swapon /swapfile >/dev/null 2>&1; then
         grep -q "swapfile" /etc/fstab 2>/dev/null || echo "/swapfile none swap sw 0 0" >> /etc/fstab
-        echo -e "${GREEN}✅ swap ${SWAP_SIZE}MB 启用成功${RESET}"
+        echo -e "  ${GREEN}✓ 已创建并启用 ${SWAP_SIZE}MB swap${RESET}"
     else
         rm -f /swapfile
-        echo -e "${YELLOW}⚠️ swap 文件无法启用，跳过，改用精简安装避免 OOM${RESET}"
+        echo -e "  ${YELLOW}⚠️ swap 启用失败，跳过${RESET}"
     fi
-else
-    echo -e "${GREEN}内存/swap 充足，跳过${RESET}"
 fi
 }
 
@@ -338,8 +301,6 @@ fi
 #############################################
 
 breathe(){
-echo
-echo -e "${YELLOW}释放内存缓存，防止低配机器 OOM...${RESET}"
 sync
 { echo 3 > /proc/sys/vm/drop_caches; } 2>/dev/null || true
 sleep 1
@@ -351,35 +312,28 @@ sleep 1
 #############################################
 
 install_dependencies(){
-echo
-echo "[1/6] 安装基础依赖"
-
-# 先检查 curl/unzip 是否已装（小内存镜像常预装，跳过 apt/apk 避免 64MB 内存 OOM）
 NEED=""
 command -v curl >/dev/null 2>&1 || NEED="$NEED curl"
 command -v unzip >/dev/null 2>&1 || NEED="$NEED unzip"
 
 if [ -z "$NEED" ]; then
-    echo "curl/unzip 已安装，跳过"
+    echo -e "  依赖: curl/unzip 已就绪"
     return
 fi
 
+echo "  安装依赖:${NEED}..."
 case $PKG in
 apt)
-    # 非交互模式，防止个别镜像卡在 apt 确认提示
     export DEBIAN_FRONTEND=noninteractive
-    apt update
-    apt install -y --no-install-recommends $NEED
-    apt clean
+    apt-get update -qq >/dev/null 2>&1
+    apt-get install -y -qq --no-install-recommends $NEED >/dev/null 2>&1
+    apt-get clean >/dev/null 2>&1
     ;;
 apk)
-    # --no-cache 边取索引边装，不落缓存，省磁盘
-    apk add --no-cache $NEED
+    apk add --no-cache -q $NEED
     ;;
 esac
-
-echo
-echo -e "${GREEN}依赖安装完成${RESET}"
+echo -e "  ${GREEN}✓ 依赖安装完成${RESET}"
 }
 
 
@@ -388,8 +342,6 @@ echo -e "${GREEN}依赖安装完成${RESET}"
 #############################################
 
 prepare_directory(){
-echo
-echo "创建工作目录"
 mkdir -p "$BASE_DIR"
 chmod 700 "$BASE_DIR"
 }
@@ -400,19 +352,16 @@ chmod 700 "$BASE_DIR"
 #############################################
 
 install_xray(){
-echo
 echo "[2/6] 安装 Xray"
 
 if command -v xray >/dev/null 2>&1; then
-    # 确保可执行（容器里可能残留 644 无执行权限的 xray）
     chmod +x "$(command -v xray)" 2>/dev/null || true
-    # 验证 xray 真的可用（残留的可能是下载中断的不完整二进制，会段错误）
     if xray version >/dev/null 2>&1; then
-        echo "检测到 Xray 已安装"
-        xray version | head -n 1
+        XRAY_VER=$(xray version | awk 'NR==1 {print $2}')
+        echo -e "  ${GREEN}✓ Xray ${XRAY_VER} 已安装${RESET}"
         return
     fi
-    echo "检测到残留 Xray 二进制损坏，重新安装..."
+    echo -e "  ${YELLOW}⚠️ 残留 Xray 二进制损坏，重新安装...${RESET}"
     rm -f "$(command -v xray)"
 fi
 
@@ -427,42 +376,28 @@ arm64)
     ;;
 esac
 
-echo
-echo "下载 Xray..."
-curl -fL --retry 5 --connect-timeout 15 "$URL" -o "$TMP"
+echo "  下载 Xray..."
+curl -fsSL --retry 5 --connect-timeout 15 "$URL" -o "$TMP"
 
-# 流式解压 + direct IO 写盘（绕过 page cache，64MB 小内存下 unzip 直接写盘会 OOM 断 SSH）
-# unzip -p 解压到 stdout，dd oflag=direct 直接写盘，不占 page cache
-# oflag=direct 在 tmpfs/FUSE/老内核 overlayfs/部分 ZFS 上会 EINVAL，失败时回退普通写
 if ! unzip -p "$TMP" xray 2>/dev/null | dd of=/usr/local/bin/xray bs=1M oflag=direct 2>/dev/null; then
     if ! unzip -p "$TMP" xray 2>/dev/null | dd of=/usr/local/bin/xray bs=1M conv=fdatasync 2>/dev/null; then
-        echo "Xray 解压失败"
+        echo -e "${RED}Xray 解压失败${RESET}"
         rm -f "$TMP" /usr/local/bin/xray
         exit 1
     fi
 fi
 
 chmod +x /usr/local/bin/xray
-
 rm -f "$TMP"
 
-# 显式校验解压产物：管道退出码只看 dd，zip 损坏/截断时会写出空文件，必须单独判断
-if [ ! -s /usr/local/bin/xray ]; then
-    echo "Xray 二进制为空（下载或解压不完整）"
-    rm -f /usr/local/bin/xray
-    exit 1
-fi
-if ! xray version >/dev/null 2>&1; then
-    echo "Xray 二进制损坏，无法执行"
+if [ ! -s /usr/local/bin/xray ] || ! xray version >/dev/null 2>&1; then
+    echo -e "${RED}Xray 二进制损坏或为空${RESET}"
     rm -f /usr/local/bin/xray
     exit 1
 fi
 
-echo
-echo "Xray 版本:"
-xray version | head -n 1
-echo
-echo -e "${GREEN}Xray 安装完成${RESET}"
+XRAY_VER=$(xray version | awk 'NR==1 {print $2}')
+echo -e "  ${GREEN}✓ Xray ${XRAY_VER} 安装完成${RESET}"
 }
 
 
@@ -500,24 +435,22 @@ pick_port(){
 #############################################
 
 generate_xray_config(){
-echo
-echo "[3/6] 生成 Xray 配置"
+echo "[3/6] 配置并启动 Xray"
 
 if [ -f "$BASE_DIR/info" ]; then
-    echo "检测到已有配置"
     source "$BASE_DIR/info"
     if [ -z "$UUID" ] || [ -z "$PORT" ] || [ -z "$WS_PATH" ]; then
-        echo "错误: 配置文件损坏"
+        echo -e "${RED}错误: $BASE_DIR/info 配置文件损坏${RESET}"
         exit 1
     fi
+    CFG_STATUS="复用已有配置"
 else
     UUID=$(xray uuid)
     PORT=$(pick_port)
     WS_PATH=$(cat /proc/sys/kernel/random/uuid | cut -d "-" -f1)
 
-    # cat|cut 管道会吞掉 cat 的失败（/proc 不可用的极端容器），空 WS_PATH 会静默生成坏配置
     if [ -z "$WS_PATH" ]; then
-        echo "错误: 生成 WS_PATH 失败（/proc/sys/kernel/random/uuid 不可用？）"
+        echo -e "${RED}错误: 生成 WS_PATH 失败${RESET}"
         exit 1
     fi
 
@@ -528,6 +461,7 @@ WS_PATH=$WS_PATH
 EOF
 
 chmod 600 "$BASE_DIR/info"
+CFG_STATUS="已生成新配置"
 fi
 
 cat > "$BASE_DIR/config.json" <<EOF
@@ -566,19 +500,13 @@ EOF
 
 chmod 600 "$BASE_DIR/config.json"
 
-echo
-echo "UUID: $UUID"
-echo "端口: $PORT"
-echo "路径: /$WS_PATH"
-echo
-echo "检查 Xray 配置"
-
-if ! xray run -test -config "$BASE_DIR/config.json"; then
-    echo "Xray 配置错误"
+if ! xray run -test -config "$BASE_DIR/config.json" >/dev/null 2>&1; then
+    echo -e "${RED}Xray 配置校验失败：${RESET}"
+    xray run -test -config "$BASE_DIR/config.json" || true
     exit 1
 fi
 
-echo -e "${GREEN}配置生成完成${RESET}"
+echo -e "  ${GREEN}✓ ${CFG_STATUS}${RESET} (端口 ${PORT} | 路径 /${WS_PATH})"
 }
 
 
@@ -587,9 +515,6 @@ echo -e "${GREEN}配置生成完成${RESET}"
 #############################################
 
 create_service(){
-echo
-echo "[4/6] 创建系统服务"
-
 if [ "$INIT" = "openrc" ]; then
     # supervise-daemon 提供进程守护（等价 systemd 的 Restart=always），需 OpenRC >= 0.42
 cat >/etc/init.d/easynode-xray <<EOF
@@ -606,7 +531,7 @@ depend() {
 EOF
     chmod +x /etc/init.d/easynode-xray
     rc-update add easynode-xray default >/dev/null 2>&1
-    rc-service easynode-xray restart
+    rc-service easynode-xray restart >/dev/null 2>&1
 else
     # systemd（Debian/Ubuntu）——总是重写，确保新版本内存限制等配置生效
 cat >/etc/systemd/system/easynode-xray.service <<EOF
@@ -638,13 +563,11 @@ WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    systemctl enable easynode-xray.service 2>/dev/null
-
+    systemctl enable easynode-xray.service >/dev/null 2>&1
     systemctl restart easynode-xray.service
 fi
 
-echo
-echo -e "${GREEN}服务启动完成${RESET}"
+echo -e "  ${GREEN}✓ easynode-xray 服务已启动${RESET}"
 }
 
 
@@ -653,18 +576,16 @@ echo -e "${GREEN}服务启动完成${RESET}"
 #############################################
 
 install_cloudflared(){
-echo
-echo "[5/6] 安装 Cloudflare Tunnel"
+echo "[4/6] 安装并启动 Cloudflare Tunnel"
 
 if command -v cloudflared >/dev/null 2>&1; then
-    # 与 xray 同样的完整性校验：残留的可能是下载中断的不完整二进制
     chmod +x "$(command -v cloudflared)" 2>/dev/null || true
     if cloudflared --version >/dev/null 2>&1; then
-        echo "检测到 cloudflared 已安装"
-        cloudflared --version
+        CF_VER=$(cloudflared --version 2>&1 | awk '{print $3}')
+        echo -e "  ${GREEN}✓ cloudflared ${CF_VER} 已安装${RESET}"
         return
     fi
-    echo "检测到残留 cloudflared 二进制损坏，重新安装..."
+    echo -e "  ${YELLOW}⚠️ 残留 cloudflared 二进制损坏，重新安装...${RESET}"
     rm -f "$(command -v cloudflared)"
 fi
 
@@ -677,21 +598,18 @@ arm64)
     ;;
 esac
 
-echo "下载 cloudflared..."
-curl -fL --retry 5 --connect-timeout 15 "$URL" -o "/usr/local/bin/cloudflared"
-
+echo "  下载 cloudflared..."
+curl -fsSL --retry 5 --connect-timeout 15 "$URL" -o "/usr/local/bin/cloudflared"
 chmod +x /usr/local/bin/cloudflared
 
 if ! cloudflared --version >/dev/null 2>&1; then
-    echo "cloudflared 二进制损坏（下载不完整或架构不对）"
+    echo -e "${RED}cloudflared 二进制损坏（下载不完整或架构不对）${RESET}"
     rm -f /usr/local/bin/cloudflared
     exit 1
 fi
 
-echo
-cloudflared --version
-echo
-echo -e "${GREEN}cloudflared 安装完成${RESET}"
+CF_VER=$(cloudflared --version 2>&1 | awk '{print $3}')
+echo -e "  ${GREEN}✓ cloudflared ${CF_VER} 安装完成${RESET}"
 }
 
 
@@ -700,9 +618,6 @@ echo -e "${GREEN}cloudflared 安装完成${RESET}"
 #############################################
 
 create_cloudflared_service(){
-echo
-echo "创建 Cloudflare Tunnel 服务"
-
 source "$BASE_DIR/info"
 
 if [ "$INIT" = "openrc" ]; then
@@ -726,7 +641,7 @@ EOF
     rc-update add easynode-cloudflared default >/dev/null 2>&1
     # 清空旧日志，避免 get_tunnel_domain 抓到上一次部署的旧隧道域名
     > /var/log/easynode-cloudflared.log 2>/dev/null || true
-    rc-service easynode-cloudflared restart
+    rc-service easynode-cloudflared restart >/dev/null 2>&1
 else
     # systemd（Debian/Ubuntu）——总是重写
     # HOME 指到独立目录 + ReadWritePaths：让 ProtectSystem=strict 可用（strict 会把 /root 挂只读）
@@ -762,15 +677,12 @@ WantedBy=multi-user.target
 EOF
 
     systemctl daemon-reload
-    systemctl enable easynode-cloudflared.service 2>/dev/null
+    systemctl enable easynode-cloudflared.service >/dev/null 2>&1
 
     # 记录 restart 时间戳，供 get_tunnel_domain 只提取本次新隧道域名（避免抓到旧域名）
     CF_RESTART_AT=$(date +"%Y-%m-%d %H:%M:%S")
     systemctl restart easynode-cloudflared.service
 fi
-
-echo
-echo -e "${GREEN}Cloudflare Tunnel 服务完成${RESET}"
 }
 
 
@@ -779,9 +691,6 @@ echo -e "${GREEN}Cloudflare Tunnel 服务完成${RESET}"
 #############################################
 
 get_tunnel_domain(){
-echo
-echo "获取 Cloudflare Tunnel 地址"
-
 unset DOMAIN
 
 for i in {1..12}
@@ -796,19 +705,16 @@ if [ -n "$DOMAIN" ]; then
     break
 fi
 
-echo "等待 Tunnel 创建... ${i}/12"
 sleep 5
 done
 
 if [ -z "$DOMAIN" ]; then
-    echo "获取 Tunnel 地址失败"
+    echo -e "${RED}获取 Tunnel 地址失败${RESET}"
     exit 1
 fi
 
 DOMAIN=${DOMAIN#https://}
-
-echo
-echo "Tunnel 地址: $DOMAIN"
+echo -e "  ${GREEN}✓ 隧道已就绪${RESET}: ${DOMAIN}"
 }
 
 
@@ -817,9 +723,6 @@ echo "Tunnel 地址: $DOMAIN"
 #############################################
 
 generate_node(){
-echo
-echo "生成节点"
-
 source "$BASE_DIR/info"
 
 NODE="vless://$UUID@$DOMAIN:443?encryption=none&security=tls&type=ws&host=$DOMAIN&path=%2F$WS_PATH#easynode"
@@ -835,13 +738,6 @@ chmod 600 "$BASE_DIR/tunnel.meta"
 umask 077
 printf '%s\n' "$DOMAIN" > "$BASE_DIR/tunnel.domain"
 chmod 600 "$BASE_DIR/tunnel.domain"
-
-echo
-echo "=============================="
-echo "EasyNode 部署完成"
-echo
-echo "$NODE"
-echo "=============================="
 }
 
 
@@ -852,27 +748,21 @@ echo "=============================="
 #############################################
 
 verify_tunnel(){
-echo
-echo "端到端校验（期望 HTTP 404）"
+echo "[6/6] 端到端链路校验"
 
 CODE=""
 for i in 1 2 3; do
-    # || true：set -e 下 curl 失败（新域名 DNS/握手未就绪，rc=6 等）会中止整个脚本，
-    # 重试循环形同虚设（真机回归：Alpine 部署停在端到端校验、退出码 6）
     CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "https://$DOMAIN/" 2>/dev/null || true)
     [ "$CODE" = "404" ] && break
     [ "$i" -lt 3 ] && sleep 5
 done
 
 if [ "$CODE" = "404" ]; then
-    echo -e "${GREEN}✅ 隧道校验通过${RESET}"
+    echo -e "  ${GREEN}✓ 链路畅通（HTTP 404）${RESET}"
     return 0
 fi
 
-echo -e "${YELLOW}⚠️ 隧道校验未通过（期望 404，实际 ${CODE:-无响应}）${RESET}"
-echo "   502=cloudflared 正常但 Xray 未应答；530=隧道未注册或连接器掉线"
-echo "   新隧道偶尔需要更长时间生效，可查看 easynode-cloudflared 服务状态/日志排查，"
-echo "   或稍后重新运行本脚本重新部署"
+echo -e "  ${YELLOW}⚠️ 校验未通过（期望 404，实际 ${CODE:-无响应}，新隧道可能仍在生效中）${RESET}"
 return 0
 }
 
@@ -884,8 +774,7 @@ return 0
 #############################################
 
 install_watchdog(){
-echo
-echo "安装域名守护（watchdog）"
+echo "[5/6] 配置守护与自愈"
 
 # 1. 守护脚本本体（每次部署都重写，幂等）
 cat > /usr/local/bin/easynode-watchdog <<'WEOF'
@@ -988,9 +877,9 @@ EOF
     chmod +x /etc/init.d/easynode-watchdog
 
     if rc-update add easynode-watchdog default >/dev/null 2>&1 && rc-service easynode-watchdog restart >/dev/null 2>&1; then
-        echo -e "${GREEN}域名守护已启用（常驻循环每 3 分钟检测一次，域名变化后自动更新 node.txt）${RESET}"
+        echo -e "  ${GREEN}✓ 域名守护 (watchdog): OpenRC 每 3 分钟${RESET}"
     else
-        echo -e "${YELLOW}⚠️ watchdog 服务启动失败，隧道换域名后需重跑本脚本同步节点${RESET}"
+        echo -e "  ${YELLOW}⚠️ watchdog 服务启动失败${RESET}"
     fi
 else
 cat >/etc/systemd/system/easynode-watchdog.service <<'EOF'
@@ -1018,9 +907,9 @@ EOF
 
     systemctl daemon-reload
     if systemctl enable --now easynode-watchdog.timer >/dev/null 2>&1; then
-        echo -e "${GREEN}域名守护已启用（timer 每 3 分钟检测一次，域名变化后自动更新 node.txt）${RESET}"
+        echo -e "  ${GREEN}✓ 域名守护 (watchdog): timer 每 3 分钟${RESET}"
     else
-        echo -e "${YELLOW}⚠️ watchdog timer 启用失败，隧道换域名后需重跑本脚本同步节点${RESET}"
+        echo -e "  ${YELLOW}⚠️ watchdog timer 启用失败${RESET}"
     fi
 fi
 }
@@ -1045,9 +934,6 @@ fi
 #############################################
 
 install_health_guard(){
-echo
-echo "安装健康守护（节点自愈）"
-
 cat > /usr/local/bin/easynode-health <<'HEOF'
 #!/bin/bash
 # EasyNode 健康守护：检测"服务在跑但节点不可用"并自动恢复。
@@ -1264,9 +1150,9 @@ EOF
     chmod +x /etc/init.d/easynode-health
 
     if rc-update add easynode-health default >/dev/null 2>&1 && rc-service easynode-health restart >/dev/null 2>&1; then
-        echo -e "${GREEN}健康守护已启用（常驻循环每 60 秒自检一次，节点不可用会自动恢复）${RESET}"
+        echo -e "  ${GREEN}✓ 健康守护 (health): OpenRC 每 60 秒${RESET}"
     else
-        echo -e "${YELLOW}⚠️ 健康守护启动失败，节点异常时需手工 systemctl/rc-service 重启${RESET}"
+        echo -e "  ${YELLOW}⚠️ 健康守护启动失败${RESET}"
     fi
 else
 cat >/etc/systemd/system/easynode-health.service <<'EOF'
@@ -1295,13 +1181,11 @@ EOF
 
     systemctl daemon-reload
     if systemctl enable --now easynode-health.timer >/dev/null 2>&1; then
-        echo -e "${GREEN}健康守护已启用（timer 每 1 分钟自检一次，节点不可用会自动恢复）${RESET}"
+        echo -e "  ${GREEN}✓ 健康守护 (health): timer 每 1 分钟${RESET}"
     else
-        echo -e "${YELLOW}⚠️ 健康守护 timer 启用失败，节点异常时需手工 systemctl restart${RESET}"
+        echo -e "  ${YELLOW}⚠️ 健康守护 timer 启用失败${RESET}"
     fi
 fi
-
-echo -e "  状态文件: ${YELLOW}${BASE_DIR}/health.json${RESET}"
 }
 
 
@@ -1310,9 +1194,6 @@ echo -e "  状态文件: ${YELLOW}${BASE_DIR}/health.json${RESET}"
 #############################################
 
 install_opt_node(){
-echo
-echo "安装优选节点生成器（easynode-opt-node）"
-
 cat > /usr/local/bin/easynode-opt-node <<'OEOF'
 #!/bin/bash
 set -u
@@ -1388,9 +1269,9 @@ EOF
     chmod +x /etc/init.d/easynode-opt-node
 
     if rc-update add easynode-opt-node default >/dev/null 2>&1 && rc-service easynode-opt-node restart >/dev/null 2>&1; then
-        echo -e "${GREEN}优选节点同步已启用（常驻循环每 5 分钟刷新 node-opt.txt）${RESET}"
+        echo -e "  ${GREEN}✓ 优选同步 (opt-node): OpenRC 每 5 分钟${RESET}"
     else
-        echo -e "${YELLOW}⚠️ 优选节点同步服务启动失败，可手动执行 /usr/local/bin/easynode-opt-node${RESET}"
+        echo -e "  ${YELLOW}⚠️ 优选节点同步服务启动失败${RESET}"
     fi
 else
 cat >/etc/systemd/system/easynode-opt-node.service <<'EOF'
@@ -1418,9 +1299,9 @@ EOF
 
     systemctl daemon-reload
     if systemctl enable --now easynode-opt-node.timer >/dev/null 2>&1; then
-        echo -e "${GREEN}优选节点同步已启用（timer 每 5 分钟刷新 node-opt.txt）${RESET}"
+        echo -e "  ${GREEN}✓ 优选同步 (opt-node): timer 每 5 分钟${RESET}"
     else
-        echo -e "${YELLOW}⚠️ 优选节点 timer 启用失败，可手动执行 /usr/local/bin/easynode-opt-node${RESET}"
+        echo -e "  ${YELLOW}⚠️ 优选节点 timer 启用失败${RESET}"
     fi
 fi
 }
@@ -1438,10 +1319,11 @@ detect_arch
 detect_init
 
 if [ "$INIT" = "none" ]; then
-    echo
     echo -e "${RED}未检测到 systemd 或 OpenRC，无法创建系统服务，退出${RESET}"
     exit 1
 fi
+
+echo -e "环境: ${GREEN}${PRETTY_NAME}${RESET} | ${ARCH_NAME} | ${INIT}"
 
 ensure_swap
 install_dependencies
@@ -1461,41 +1343,29 @@ install_health_guard
 install_opt_node
 verify_tunnel
 
+OPT_NODE_LINE=$(cat "$BASE_DIR/node-opt.txt" 2>/dev/null || true)
+
 echo
-echo "===================================="
-echo -e "${GREEN}EasyNode 部署完成${RESET}"
+echo "----------------------------------------"
+echo -e "${GREEN}部署完成${RESET}"
 echo
-echo "服务状态:"
-echo "- Xray: systemctl status easynode-xray"
-echo "- Tunnel: systemctl status easynode-cloudflared"
+echo "直连节点 (/etc/easynode/node.txt):"
+echo "  $NODE"
+if [ -n "$OPT_NODE_LINE" ]; then
 echo
-echo "域名守护:"
-if [ "$INIT" = "openrc" ]; then
-    echo "- watchdog 常驻循环每 3 分钟检测（rc-service easynode-watchdog status）"
-else
-    echo "- systemctl list-timers easynode-watchdog.timer"
+echo "优选节点 (/etc/easynode/node-opt.txt):"
+echo "  $OPT_NODE_LINE"
 fi
 echo
-echo "健康守护（节点不可用会自动恢复）:"
+echo "常用命令:"
+echo "  切换优选 IP/域名 : easynode-opt-node <优选域名或IP>"
+echo "  查看自愈状态     : cat /etc/easynode/health.json"
 if [ "$INIT" = "openrc" ]; then
-    echo "- health 常驻循环每 60 秒自检（rc-service easynode-health status）"
+echo "  查看服务状态     : rc-service easynode-xray status && rc-service easynode-cloudflared status"
 else
-    echo "- systemctl list-timers easynode-health.timer"
+echo "  查看服务状态     : systemctl status easynode-xray easynode-cloudflared"
 fi
-echo "- 状态文件: /etc/easynode/health.json"
-echo "- 手动执行一次: /usr/local/bin/easynode-health"
-echo
-echo "内存挡位:"
-echo "- 实测 ${MEM_TOTAL}MB → 挡位 ${MEM_TIER}"
-echo "- xray: MemoryHigh=$XRAY_MEM_HIGH MemoryMax=$XRAY_MEM_MAX"
-echo "- cloudflared: MemoryHigh=$CF_MEM_HIGH MemoryMax=$CF_MEM_MAX"
-echo
-echo "节点保存:"
-echo "- 直连隧道节点: /etc/easynode/node.txt"
-echo "- 优选域名节点: /etc/easynode/node-opt.txt（切换优选域名/IP：/usr/local/bin/easynode-opt-node <优选域名或IP>）"
-echo "（隧道/机器重启后域名会变，watchdog/health 会自动更新上述文件，客户端重新导入一次即可）"
-echo "（只重启 xray 不会换域名；只有 cloudflared 重启才会换域名）"
-echo "===================================="
+echo "----------------------------------------"
 }
 
 

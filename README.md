@@ -1,91 +1,139 @@
+<div align="center">
+
 # EasyNode
 
-> 一台 NAT 小鸡，一条命令，一个能用的节点。
+**一台 NAT 小鸡，一条命令，一个自动续命的节点。**
 
-专为 NAT VPS 设计：没有公网 IP、没有开放端口、内存只有 128MB，也能一键部署出可用的 VLESS 节点。
+专为无公网 IP、无开放端口、低至 64MB/128MB 内存的 NAT VPS 设计的一键 VLESS + WebSocket + Cloudflare Quick Tunnel 部署工具。
 
+![Version](https://img.shields.io/badge/version-v1.3.3-2ea44f?style=flat-square)
+![OS](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20Alpine-blue?style=flat-square)
+![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64-informational?style=flat-square)
+![Protocol](https://img.shields.io/badge/Core-Xray%20%2B%20cloudflared-orange?style=flat-square)
+
+</div>
+
+---
+
+## 架构原理
+
+隧道由小鸡主动出站建立，**无需公网 IP、无需开放入站端口、无需域名与 TLS 证书**，天然穿透 NAT。
+
+```mermaid
+flowchart LR
+    C["客户端 (v2rayN / Shadowrocket)"] -->|"直连: *.trycloudflare.com<br/>或 优选 IP/域名 + SNI/Host"| CF["Cloudflare Edge"]
+    CF -->|"Quick Tunnel 出站穿透"| CFD["cloudflared (NAT 小鸡)"]
+    CFD -->|"127.0.0.1:随机端口"| X["Xray (VLESS + WS)"]
 ```
-你的客户端 ──▶ Cloudflare Quick Tunnel ──▶ 小鸡上的 Xray (127.0.0.1)
-  vless+ws        trycloudflare.com            随机本地端口
-```
 
-**不需要**公网 IP、开放端口、域名、证书——全部免费。隧道由小鸡主动出站建立，所以 NAT 天然穿透。
+---
 
-## 安装与卸载
+## 快速开始
 
-在目标机器上以 root 执行。
+在目标机器以 `root` 执行（Alpine 需先 `apk add bash`）：
 
-**部署**（首次安装，或想重新生成节点）
+### 一键部署 / 更新
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh | bash
 ```
 
-跑完会输出一条 `vless://` 链接，导入客户端（v2rayN / v2rayNG / Shadowrocket 等）即可。链接同时保存在 `/etc/easynode/node.txt`。
+部署完成后会生成两份可用链接：
+- **直连节点**：`/etc/easynode/node.txt`
+- **优选节点**：`/etc/easynode/node-opt.txt`（默认使用 `cf.090227.xyz`，详见下方优选用法）
 
-**卸载**（删掉服务、二进制、配置、swap，不留痕迹）
+> 重复执行部署脚本**不会**改动 UUID、本地端口与 WS 路径，仅更新组件与隧道。
+
+### 卸载清理
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh | bash -s -- uninstall
 ```
 
-> Alpine 需先 `apk add bash`。重跑部署不会换 UUID / 端口 / 路径，只换隧道域名。
+将完整移除服务、守护定时器、二进制文件、配置目录及自动创建的 `/swapfile`。
 
-## 特性
+---
 
-- **一键部署**：Debian / Ubuntu / Alpine，amd64 / arm64
-- **域名自愈**：隧道换域名后自动同步 `node.txt`
-- **节点自愈**：每分钟端到端体检，服务"看着正常但用不了"时自动恢复
-- **只恢复不重建**：UUID / 端口 / 路径全程复用，xray 崩溃恢复后客户端无需改动
-- **小内存可用**：自动建 swap、精简安装、按机器内存自动设置合理上限
+## 优选 IP / 优选域名用法
+
+临时隧道域名在 `cloudflared` 重启后会变化，直接套优选 IP 时客户端的 `SNI` 和 `Host` 必须随隧道域名同步更新。
+
+EasyNode 内置了 `easynode-opt-node` 并配置了 **5 分钟定时刷新**（且隧道域名变化时会立即联动刷新）：
+
+```bash
+# 指定自定义优选域名或优选 IP（IPv4 / IPv6 均可，会自动记忆）
+/usr/local/bin/easynode-opt-node cf.090227.xyz
+
+# 查看最新优选节点链接
+cat /etc/easynode/node-opt.txt
+```
+
+---
+
+## 核心特性
+
+| 特性 | 说明 |
+|:--|:--|
+| **零门槛穿透** | 出站建立 Cloudflare Quick Tunnel，免公网 IP、免开端口、免域名证书 |
+| **三端自适应** | 支持 Debian / Ubuntu（systemd）与 Alpine（OpenRC），支持 `amd64` / `arm64` |
+| **端到端自愈** | `easynode-health` 每分钟校验本地端口与隧道 HTTP 404 状态，假死自动重启恢复 |
+| **域名自动同步** | `easynode-watchdog` 每 3 分钟核对最新隧道域名并原子更新 `node.txt` 与 `node-opt.txt` |
+| **只恢复不重建** | UUID、监听端口与 WS 路径持久化在 `/etc/easynode/info`，自愈不破坏配置 |
+| **小内存友好** | 流式解压 + Direct IO 写盘防 page cache 爆内存，自动创建 Swap 并按内存分挡限流 |
+
+---
 
 ## 内存挡位自适应
 
-脚本按实测内存自动落挡，给 xray / cloudflared 设置合适的 `GOMEMLIMIT` + `MemoryHigh` + `MemoryMax`：
+系统 `MemTotal` 通常比商家标称少 2%–10%（内核与固件占用）。脚本按**下浮 15% 再减 12MB** 的容差自动落挡，为 `xray` 与 `cloudflared` 设置 `GOMEMLIMIT`、`MemoryHigh` 与 `MemoryMax`，防止小鸡 OOM 或长期触发内存回收导致服务假死：
 
-| 机器内存 | xray High/Max | cloudflared High/Max |
+| 标称内存 | Xray (`High / Max`) | Cloudflared (`High / Max`) |
 |:--|:--|:--|
-| 64M | 32M / 40M | 36M / 44M |
-| 128M | 48M / 56M | 52M / 64M |
-| 256M | 72M / 88M | 80M / 96M |
-| 512M | 96M / 128M | 80M / 112M |
-| 1G+ | 256M / 384M | 128M / 256M |
+| **64 MB** | `32M / 40M` | `36M / 44M` |
+| **128 MB** | `48M / 56M` | `52M / 64M` |
+| **256 MB** | `72M / 88M` | `80M / 96M` |
+| **512 MB** | `96M / 128M` | `80M / 112M` |
+| **1 GB+** | `256M / 384M` | `128M / 256M` |
 
-落挡按**商家标称值**判断，不是直接卡实测值——装完系统 `MemTotal` 会比标称少 2%~10%（内核、保留内存、固件占用），小机器这一份固定开销占比更大。所以阈值留了「下浮 15% 再减 12MB」的容差：标称 512M 实测 452M、标称 1G 实测 910M 都能正确落挡。
+---
 
-> 为什么要分层而不是一律给很小的值：xray 空载就要十几 MB，卡太紧会被 cgroup OOM 杀掉；而 `MemoryHigh` 长期顶住会让进程把 CPU 全耗在内存回收上，表现为 **`systemctl status` 一切正常、节点却连不上**。容差故意往大一挡偏——限制偏宽只是少层护栏，偏紧会直接卡死。
+## 运维与排障
 
-## 支持环境
+<details>
+<summary>常用状态检查命令</summary>
 
-Debian / Ubuntu / Alpine（Alpine 需 bash） · amd64 / arm64 · 内存 64MB 起（128MB 以下建议有 swap） · 磁盘 1GB 起
+```bash
+# 查看自愈状态（status: ok 表示端到端畅通）
+cat /etc/easynode/health.json
 
-## 常见问题
+# 手动触发一次健康自检
+/usr/local/bin/easynode-health
 
-**节点连不上怎么办？**
-按顺序看三处：`cat /etc/easynode/health.json`（`status: ok` 表示链路通）→ `systemctl status easynode-xray easynode-cloudflared` → `cat /etc/easynode/node.txt`。服务都在跑还连不上，通常是隧道换过域名，拿 `node.txt` 里的新链接重新导入一次即可。
+# 查看服务状态（systemd）
+systemctl status easynode-xray easynode-cloudflared
+systemctl list-timers 'easynode-*'
 
-**`systemctl status` 正常，为什么还是不能用？**
-这是两种不同的"死法"。`Restart=always` 只能发现进程退出；内存被卡死或隧道连接掉线时进程还活着，status 正常但节点已经不可用。内置的健康守护（每分钟）专门检测这种情况并自动恢复。
+# 查看服务状态（Alpine OpenRC）
+rc-service easynode-xray status
+rc-service easynode-cloudflared status
+```
 
-**崩溃后节点会被重建吗？**
-不会。自愈只做"重启服务"和"域名变化时重写 node.txt"，UUID / 端口 / 路径永远是原来那套。
+</details>
 
-**隧道域名能固定吗？**
-不能。Quick Tunnel 是临时隧道，cloudflared 每次重启（含机器重启、服务重启）域名都会变。脚本会把当前域名持久化到 `/etc/easynode/tunnel.domain` 并同步进 `node.txt`。
+<details>
+<summary>常见问题</summary>
 
-> **用优选域名套 CF 的话**（节点指向 `cf.xxx.xyz` 这类优选 IP、拿隧道域名当 SNI/host）：换域名后 SNI 和 host 都得跟着改。执行 `/usr/local/bin/easynode-opt-node` 会按当前域名重新生成带优选域名的完整节点，写入 `/etc/easynode/node-opt.txt`（已配 timer 每 5 分钟自动刷新）。
->
-> 想彻底免维护只能换 Cloudflare 命名 Tunnel（需要自己托管的域名）。
+1. **节点突然连不上怎么办？**
+   先看 `cat /etc/easynode/health.json`。若服务正常但连不上，通常是临时隧道切换了域名，从 `/etc/easynode/node.txt` 或 `/etc/easynode/node-opt.txt` 重新导入最新链接即可。
+2. **临时隧道域名能完全固定吗？**
+   不能。Quick Tunnel 每次重建会话都会分配新域名；如需永久固定域名，请使用带自有域名的 Cloudflare Named Tunnel。
+3. **速度表现如何？**
+   流量经 Cloudflare 中转，适合作为备用或轻量节点；配合本地低延迟 CF 优选 IP/域名可明显改善直连体验，上限仍受限于小鸡到 Cloudflare 边缘节点的线路质量。
 
-**需要开放端口吗？**
-不需要，全程出站。
+</details>
 
-## 关于速度
-
-如实说：**不快**。流量走 Cloudflare 中转，国内直连延迟偏高。配合 Cloudflare 优选 IP（如 CloudflareSpeedTest 选出本地延迟最低的 CF 节点 IP，替换节点里的 host）会有明显改善，但速度上限仍取决于小鸡到 Cloudflare 的线路。
-
-> 定位：备用节点、轻量使用，别当主力大流量线路。
+---
 
 ## 免责声明
 
-本项目仅供学习和技术交流，请遵守当地法律法规及服务商条款，使用后果由使用者自行承担。
+本项目仅供学习与网络技术交流使用，请严格遵守当地法律法规及服务商条款，使用所产生的一切后果由使用者自行承担。
