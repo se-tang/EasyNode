@@ -1395,16 +1395,18 @@ if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
     GREEN=$'\033[32m'
     YELLOW=$'\033[33m'
     RED=$'\033[31m'
-    HL_DIRECT=$'\033[1;30;42m'
-    HL_OPT=$'\033[1;30;46m'
     RESET=$'\033[0m'
+    HL_DIRECT='\033[1;32m'
+    HL_OPT='\033[1;36m'
+    HL_RESET='\033[0m'
 else
     GREEN=""
     YELLOW=""
     RED=""
+    RESET=""
     HL_DIRECT=""
     HL_OPT=""
-    RESET=""
+    HL_RESET=""
 fi
 
 # 基于 POSIX od 的原始字节解码：兼容 glibc (Debian) 与 musl (Alpine)，零子进程开销
@@ -1675,8 +1677,8 @@ copy_osc52(){
         printf '\033]52;c;%s\a' "$b64"
         echo -e "  ${GREEN}✓ ${label}已复制到剪贴板${RESET}"
     else
-        echo -e "  ${YELLOW}终端不支持剪贴板写入，已直接显示（截图前请打码 UUID 和域名）：${RESET}"
-        echo "  $text"
+        printf '%b\n' "  ${YELLOW}终端不支持剪贴板写入，已直接显示（截图前请打码 UUID 和域名）：${RESET}"
+        printf '%s\n' "$text"
     fi
 }
 
@@ -1896,14 +1898,12 @@ page_deploy(){
         direct_link=$(cat "$BASE_DIR/node.txt" 2>/dev/null || true)
         opt_link=$(cat "$BASE_DIR/node-opt.txt" 2>/dev/null || true)
         if [ -n "$direct_link" ]; then
-            echo
-            echo "  直连节点:"
-            echo -e "  ${HL_DIRECT}${direct_link}${RESET}"
+            printf '\n直连节点：\n'
+            printf '%b%s%b\n' "$HL_DIRECT" "$direct_link" "$HL_RESET"
         fi
         if [ -n "$opt_link" ]; then
-            echo
-            echo "  优选节点:"
-            echo -e "  ${HL_OPT}${opt_link}${RESET}"
+            printf '\n优选节点：\n'
+            printf '%b%s%b\n' "$HL_OPT" "$opt_link" "$HL_RESET"
         fi
     else
         echo -e "  ${RED}✗ 部署失败，请查看 /var/log/easynode-install.log${RESET}"
