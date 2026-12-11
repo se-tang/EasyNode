@@ -17,10 +17,12 @@ fi
 
 VERSION="1.3.3"
 VERBOSE=0
+NO_PANEL=0
 ACTION_ARG=""
 for _arg in "$@"; do
     case "$_arg" in
         --verbose|-v) VERBOSE=1 ;;
+        --no-panel) NO_PANEL=1 ;;
         *) [ -z "$ACTION_ARG" ] && ACTION_ARG="$_arg" ;;
     esac
 done
@@ -1388,147 +1390,77 @@ else
     RESET=""
 fi
 
-# 计算纯文本（去除 ANSI 转义后）的终端显示宽度，并支持按最大宽度截断
-# 规则：ASCII / 常见符号 1 列，CJK / 全角字符 2 列；不依赖外部 wcwidth 工具
-strip_ansi(){
-    local s="$1" out="" i=0 n=${#1} ch
-    local old_lc="${LC_ALL:-}"
-    LC_ALL=C
-    n=${#s}
-    while [ "$i" -lt "$n" ]; do
-        ch="${s:$i:1}"
-        if [ "$ch" = $'\033' ] && [ $((i + 1)) -lt "$n" ] && [ "${s:$((i+1)):1}" = "[" ]; then
-            i=$((i + 2))
-            while [ "$i" -lt "$n" ]; do
-                ch="${s:$i:1}"
-                i=$((i + 1))
-                case "$ch" in
-                    [A-Za-z]) break ;;
-                esac
-            done
-        else
-            out+="$ch"
-            i=$((i + 1))
-        fi
-    done
-    if [ -n "$old_lc" ]; then LC_ALL="$old_lc"; else unset LC_ALL; fi
-    printf '%s' "$out"
-}
-
+# 基于 POSIX od 的原始字节解码：兼容 glibc (Debian) 与 musl (Alpine)，零子进程开销
+_CW=1
 char_width(){
     local cp="$1"
-    if [ "$cp" -ge 4352 ] && [ "$cp" -le 4447 ]; then echo 2; return; fi       # Hangul Jamo
-    if [ "$cp" -ge 11904 ] && [ "$cp" -le 42191 ]; then echo 2; return; fi     # CJK / Kana / Bopomofo / Yi
-    if [ "$cp" -ge 44032 ] && [ "$cp" -le 55215 ]; then echo 2; return; fi     # Hangul Syllables
-    if [ "$cp" -ge 63744 ] && [ "$cp" -le 64255 ]; then echo 2; return; fi     # CJK Compat
-    if [ "$cp" -ge 65040 ] && [ "$cp" -le 65135 ]; then echo 2; return; fi     # Vertical / Small forms
-    if [ "$cp" -ge 65280 ] && [ "$cp" -le 65376 ]; then echo 2; return; fi     # Fullwidth ASCII / Punct
-    if [ "$cp" -ge 65504 ] && [ "$cp" -le 65510 ]; then echo 2; return; fi     # Fullwidth Symbols
-    if [ "$cp" -ge 131072 ] && [ "$cp" -le 262143 ]; then echo 2; return; fi   # CJK Ext B+
-    echo 1
-}
-
-disp_width(){
-    local s="$1" w=0 i=0 n b1 b2 b3 b4 cp cw
-    local old_lc="${LC_ALL:-}"
-    LC_ALL=C
-    n=${#s}
-    while [ "$i" -lt "$n" ]; do
-        printf -v b1 '%d' "'${s:$i:1}" 2>/dev/null || b1=0
-        if [ "$b1" -eq 27 ] && [ $((i + 1)) -lt "$n" ] && [ "${s:$((i+1)):1}" = "[" ]; then
-            i=$((i + 2))
-            while [ "$i" -lt "$n" ]; do
-                local c="${s:$i:1}"
-                i=$((i + 1))
-                case "$c" in [A-Za-z]) break ;; esac
-            done
-            continue
-        fi
-        if [ "$b1" -lt 128 ]; then
-            w=$((w + 1))
-            i=$((i + 1))
-        elif [ "$b1" -lt 224 ] && [ $((i + 1)) -lt "$n" ]; then
-            w=$((w + 1))
-            i=$((i + 2))
-        elif [ "$b1" -lt 240 ] && [ $((i + 2)) -lt "$n" ]; then
-            printf -v b2 '%d' "'${s:$((i+1)):1}" 2>/dev/null || b2=128
-            printf -v b3 '%d' "'${s:$((i+2)):1}" 2>/dev/null || b3=128
-            cp=$(( ((b1 & 15) << 12) | ((b2 & 63) << 6) | (b3 & 63) ))
-            cw=$(char_width "$cp")
-            w=$((w + cw))
-            i=$((i + 3))
-        elif [ $((i + 3)) -lt "$n" ]; then
-            printf -v b2 '%d' "'${s:$((i+1)):1}" 2>/dev/null || b2=128
-            printf -v b3 '%d' "'${s:$((i+2)):1}" 2>/dev/null || b3=128
-            printf -v b4 '%d' "'${s:$((i+3)):1}" 2>/dev/null || b4=128
-            cp=$(( ((b1 & 7) << 18) | ((b2 & 63) << 12) | ((b3 & 63) << 6) | (b4 & 63) ))
-            cw=$(char_width "$cp")
-            w=$((w + cw))
-            i=$((i + 4))
-        else
-            w=$((w + 1))
-            i=$((i + 1))
-        fi
-    done
-    if [ -n "$old_lc" ]; then LC_ALL="$old_lc"; else unset LC_ALL; fi
-    echo "$w"
+    _CW=1
+    if [ "$cp" -ge 4352 ] && [ "$cp" -le 4447 ]; then _CW=2; return; fi
+    if [ "$cp" -ge 11904 ] && [ "$cp" -le 42191 ]; then _CW=2; return; fi
+    if [ "$cp" -ge 44032 ] && [ "$cp" -le 55215 ]; then _CW=2; return; fi
+    if [ "$cp" -ge 63744 ] && [ "$cp" -le 64255 ]; then _CW=2; return; fi
+    if [ "$cp" -ge 65040 ] && [ "$cp" -le 65135 ]; then _CW=2; return; fi
+    if [ "$cp" -ge 65280 ] && [ "$cp" -le 65376 ]; then _CW=2; return; fi
+    if [ "$cp" -ge 65504 ] && [ "$cp" -le 65510 ]; then _CW=2; return; fi
+    if [ "$cp" -ge 131072 ] && [ "$cp" -le 262143 ]; then _CW=2; return; fi
 }
 
 # 将字符串（可含 ANSI 颜色）按目标显示宽度截断并右侧补空格
 pad(){
-    local s="$1" target="$2" out="" w=0 i=0 n b1 b2 b3 b4 cp cw has_ansi=0
-    local old_lc="${LC_ALL:-}"
-    LC_ALL=C
-    n=${#s}
+    local s="$1" target="$2"
+    local -a bytes
+    local out="" w=0 i=0 n b1 b2 b3 b4 cp clen=1 has_ansi=0
+    bytes=($(printf '%s' "$s" | od -A n -t u1))
+    n=${#bytes[@]}
     while [ "$i" -lt "$n" ]; do
-        printf -v b1 '%d' "'${s:$i:1}" 2>/dev/null || b1=0
-        if [ "$b1" -eq 27 ] && [ $((i + 1)) -lt "$n" ] && [ "${s:$((i+1)):1}" = "[" ]; then
-            local seq=$'\033['
+        b1=${bytes[$i]}
+        if [ "$b1" -eq 27 ] && [ $((i + 1)) -lt "$n" ] && [ "${bytes[$((i+1))]}" -eq 91 ]; then
+            local seq="\x1b["
             i=$((i + 2))
             while [ "$i" -lt "$n" ]; do
-                local c="${s:$i:1}"
-                seq+="$c"
+                local cb=${bytes[$i]}
+                seq+=$(printf '\\x%02x' "$cb")
                 i=$((i + 1))
-                case "$c" in [A-Za-z]) break ;; esac
+                if { [ "$cb" -ge 65 ] && [ "$cb" -le 90 ]; } || { [ "$cb" -ge 97 ] && [ "$cb" -le 122 ]; }; then
+                    break
+                fi
             done
             out+="$seq"
             has_ansi=1
             continue
         fi
-        local clen=1 cw=1
         if [ "$b1" -lt 128 ]; then
-            clen=1; cw=1
+            clen=1; _CW=1
         elif [ "$b1" -lt 224 ] && [ $((i + 1)) -lt "$n" ]; then
-            clen=2; cw=1
+            clen=2; _CW=1
         elif [ "$b1" -lt 240 ] && [ $((i + 2)) -lt "$n" ]; then
             clen=3
-            printf -v b2 '%d' "'${s:$((i+1)):1}" 2>/dev/null || b2=128
-            printf -v b3 '%d' "'${s:$((i+2)):1}" 2>/dev/null || b3=128
+            b2=${bytes[$((i+1))]}; b3=${bytes[$((i+2))]}
             cp=$(( ((b1 & 15) << 12) | ((b2 & 63) << 6) | (b3 & 63) ))
-            cw=$(char_width "$cp")
+            char_width "$cp"
         elif [ $((i + 3)) -lt "$n" ]; then
             clen=4
-            printf -v b2 '%d' "'${s:$((i+1)):1}" 2>/dev/null || b2=128
-            printf -v b3 '%d' "'${s:$((i+2)):1}" 2>/dev/null || b3=128
-            printf -v b4 '%d' "'${s:$((i+3)):1}" 2>/dev/null || b4=128
+            b2=${bytes[$((i+1))]}; b3=${bytes[$((i+2))]}; b4=${bytes[$((i+3))]}
             cp=$(( ((b1 & 7) << 18) | ((b2 & 63) << 12) | ((b3 & 63) << 6) | (b4 & 63) ))
-            cw=$(char_width "$cp")
+            char_width "$cp"
+        else
+            clen=1; _CW=1
         fi
-        if [ $((w + cw)) -gt "$target" ]; then
+        if [ $((w + _CW)) -gt "$target" ]; then
             break
         fi
-        out+="${s:$i:$clen}"
-        w=$((w + cw))
+        local j=0
+        while [ "$j" -lt "$clen" ]; do
+            out+=$(printf '\\x%02x' "${bytes[$((i + j))]}")
+            j=$((j + 1))
+        done
+        w=$((w + _CW))
         i=$((i + clen))
     done
-    if [ -n "$old_lc" ]; then LC_ALL="$old_lc"; else unset LC_ALL; fi
-    [ "$has_ansi" -eq 1 ] && out+="$RESET"
+    printf '%b' "$out"
+    [ "$has_ansi" -eq 1 ] && printf '%s' "$RESET"
     local pad_n=$((target - w))
-    if [ "$pad_n" -gt 0 ]; then
-        printf '%s%*s' "$out" "$pad_n" ""
-    else
-        printf '%s' "$out"
-    fi
+    [ "$pad_n" -gt 0 ] && printf '%*s' "$pad_n" ""
 }
 
 box_top(){    printf '╭──────────────────────────────────────────────────────────╮\n'; }
@@ -1651,24 +1583,33 @@ render_main_panel(){
         dom_rel=$(rel_time "$dom_updated")
     fi
 
-    # 顶部状态行（正常 / 等待 / 异常）
-    local status_line="" is_error=0
+    # 顶部状态行（未部署 / 正常 / 等待 / 异常）
+    local status_line="" is_error=0 deployed=1
     local xray_str cf_str
-    [ "$xray_ok" -eq 1 ] && xray_str="${GREEN}运行中${RESET}" || xray_str="${RED}已停止${RESET}"
 
-    if [ "$xray_ok" -eq 1 ] && [ "$cf_ok" -eq 1 ] && [ "$h_status" = "ok" ]; then
-        cf_str="${GREEN}在线${RESET}"
-        status_line="  ${GREEN}✓ 运行正常${RESET}   隧道在线 · 链路校验通过 · ${h_rel}"
-    elif [ "$xray_ok" -eq 1 ] && [ "$cf_ok" -eq 1 ] && [ -z "$h_status" ]; then
-        cf_str="${YELLOW}校验中${RESET}"
-        status_line="  ${YELLOW}! 链路校验中${RESET}   隧道刚创建，等待首次体检"
+    if [ ! -f "$BASE_DIR/info" ]; then
+        deployed=0
+        xray_str="${YELLOW}未安装${RESET}"
+        cf_str="${YELLOW}未安装${RESET}"
+        guard_str="${YELLOW}未启用${RESET}"
+        status_line="  ${YELLOW}! 未部署${RESET}     尚未安装节点服务，请选 1 一键部署"
     else
-        is_error=1
-        [ "$cf_ok" -eq 1 ] && cf_str="${RED}无响应${RESET}" || cf_str="${RED}已停止${RESET}"
-        if [ "$h_cf_rst" -gt 0 ]; then
-            status_line="  ${RED}✗ 隧道无响应${RESET}   已自动恢复 ${h_cf_rst} 次仍失败"
+        [ "$xray_ok" -eq 1 ] && xray_str="${GREEN}运行中${RESET}" || xray_str="${RED}已停止${RESET}"
+
+        if [ "$xray_ok" -eq 1 ] && [ "$cf_ok" -eq 1 ] && [ "$h_status" = "ok" ]; then
+            cf_str="${GREEN}在线${RESET}"
+            status_line="  ${GREEN}✓ 运行正常${RESET}   隧道在线 · 链路校验通过 · ${h_rel}"
+        elif [ "$xray_ok" -eq 1 ] && [ "$cf_ok" -eq 1 ] && [ -z "$h_status" ]; then
+            cf_str="${YELLOW}校验中${RESET}"
+            status_line="  ${YELLOW}! 链路校验中${RESET}   隧道刚创建，等待首次体检"
         else
-            status_line="  ${RED}✗ 隧道无响应${RESET}   服务或链路异常，请排查"
+            is_error=1
+            [ "$cf_ok" -eq 1 ] && cf_str="${RED}无响应${RESET}" || cf_str="${RED}已停止${RESET}"
+            if [ "$h_cf_rst" -gt 0 ]; then
+                status_line="  ${RED}✗ 隧道无响应${RESET}   已自动恢复 ${h_cf_rst} 次仍失败"
+            else
+                status_line="  ${RED}✗ 隧道无响应${RESET}   服务或链路异常，请排查"
+            fi
         fi
     fi
 
@@ -1682,16 +1623,20 @@ render_main_panel(){
     box_line "$(pad "  内存      : ${mem_str}" 32)优选地址  : ${opt_dom}"
     box_line "$(pad "  自愈守护  : ${guard_str}" 32)域名变更  : ${dom_rel}"
     box_bottom
-    echo "  1. 查看 / 复制节点链接      (直连 · 优选)"
-    echo "  2. 切换优选地址             (换成其他域名或 IP)"
-    echo "  3. 重启 Xray / 隧道"
-    echo "  4. 自愈记录与日志"
+    echo "  1. 部署 / 更新隧道节点      (Xray + CF 隧道 + 自愈)"
+    echo "  2. 查看 / 复制节点链接      (直连 · 优选)"
+    echo "  3. 切换优选地址             (换成其他域名或 IP)"
+    echo "  4. 重启 Xray / 隧道"
+    echo "  5. 自愈记录与日志"
+    echo "  6. 卸载清理"
     echo "  0. 退出"
     if [ "$is_error" -eq 1 ]; then
         echo
-        echo -e "  ${RED}建议：选 3 重启隧道；仍失败请选 4 查看日志${RESET}"
+        echo -e "  ${RED}建议：选 4 重启隧道；仍失败请选 5 查看日志${RESET}"
     fi
     echo
+    DEF_CHOICE=2
+    [ "$deployed" -eq 0 ] && DEF_CHOICE=1
 }
 
 pause_back(){
@@ -1915,19 +1860,49 @@ page_logs(){
     pause_back
 }
 
+page_deploy(){
+    echo
+    echo "  [部署 / 更新隧道节点]"
+    if curl -fsSL "https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh?$(date +%s)" | bash -s -- deploy --no-panel; then
+        echo -e "  ${GREEN}✓ 部署流程已结束${RESET}"
+    else
+        echo -e "  ${RED}✗ 部署失败，请查看 /var/log/easynode-install.log${RESET}"
+    fi
+    pause_back
+}
+
+page_uninstall(){
+    local ans
+    echo
+    printf '  确认卸载 EasyNode 并清理所有服务与配置？[y/N]: '
+    read -r ans || exit 0
+    case "$ans" in
+        y|Y|yes|YES)
+            curl -fsSL "https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh?$(date +%s)" | bash -s -- uninstall
+            exit 0
+            ;;
+        *)
+            return 0
+            ;;
+    esac
+}
+
+DEF_CHOICE=1
 while true; do
     render_main_panel
-    printf '❯ 请输入编号 [默认: 1]: '
+    printf '❯ 请输入编号 [默认: %s]: ' "$DEF_CHOICE"
     read -r choice || exit 0
-    choice=${choice:-1}
+    choice=${choice:-$DEF_CHOICE}
     case "$choice" in
         0) exit 0 ;;
-        1) page_nodes ;;
-        2) page_switch_opt ;;
-        3) page_restart_services ;;
-        4) page_logs ;;
+        1) page_deploy ;;
+        2) page_nodes ;;
+        3) page_switch_opt ;;
+        4) page_restart_services ;;
+        5) page_logs ;;
+        6) page_uninstall ;;
         *)
-            echo -e "  ${YELLOW}无效编号，请输入 0-4${RESET}"
+            echo -e "  ${YELLOW}无效编号，请输入 0-6${RESET}"
             sleep 1
             ;;
     esac
@@ -2006,7 +1981,7 @@ else
     echo
 fi
 
-if [ -r /dev/tty ] && [ -w /dev/tty ] && [ "$VERBOSE" -eq 0 ]; then
+if [ "$NO_PANEL" -eq 0 ] && [ -r /dev/tty ] && [ -w /dev/tty ] && [ "$VERBOSE" -eq 0 ]; then
     exec /usr/local/bin/easynode </dev/tty
 fi
 
@@ -2149,7 +2124,20 @@ echo "  cat $BASE_DIR/health.json"
 # 所以任何"能拦住 source"的判断都会同时拦住正常执行。这个守卫不要再加了。
 #############################################
 
+open_panel_only(){
+check_root
+install_panel >/dev/null
+if [ -r /dev/tty ] && [ -w /dev/tty ]; then
+    exec /usr/local/bin/easynode </dev/tty
+else
+    echo -e "${GREEN}EasyNode 面板已就绪。${RESET}输入 ${GREEN}easynode${RESET} 打开面板。"
+fi
+}
+
 case "${ACTION_ARG:-}" in
+    deploy|install)
+        main
+        ;;
     uninstall|remove|delete)
         uninstall
         ;;
@@ -2157,6 +2145,6 @@ case "${ACTION_ARG:-}" in
         install_health_only
         ;;
     *)
-        main
+        open_panel_only
         ;;
 esac
