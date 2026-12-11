@@ -770,6 +770,8 @@ chmod 600 "$BASE_DIR/tunnel.meta"
 umask 077
 printf '%s\n' "$DOMAIN" > "$BASE_DIR/tunnel.domain"
 chmod 600 "$BASE_DIR/tunnel.domain"
+# 清掉上一条隧道遗留的 health.json，避免面板误报旧隧道失败
+rm -f "$BASE_DIR/health.json"
 }
 
 
@@ -1196,7 +1198,8 @@ if [ "$INIT" = "openrc" ]; then
     sed -i '/easynode-health/d' /etc/crontabs/root 2>/dev/null || true
 cat > /usr/local/bin/easynode-health-loop <<'LEOF'
 #!/bin/sh
-# EasyNode 健康守护常驻循环：每 60 秒端到端自检一次
+# EasyNode 健康守护常驻循环：启动先等 60 秒避开刚部署/重启预热期，再每 60 秒端到端自检
+sleep 60
 while true; do
     /usr/local/bin/easynode-health >/dev/null 2>&1 || true
     sleep 60
@@ -1534,12 +1537,17 @@ render_main_panel(){
     is_unit_active "easynode-xray" "$init_mode" && xray_ok=1
     is_unit_active "easynode-cloudflared" "$init_mode" && cf_ok=1
 
-    # 读取健康状态
-    local h_status h_checked h_cf_rst h_rel
+    # 读取健康状态（若 health.json 记录的是旧域名，视为待校验）
+    local h_status h_checked h_cf_rst h_rel h_dom cur_dom
     h_status=$(json_val "$BASE_DIR/health.json" "status")
     h_checked=$(json_val "$BASE_DIR/health.json" "checked")
+    h_dom=$(json_val "$BASE_DIR/health.json" "domain")
     h_cf_rst=$(json_val "$BASE_DIR/health.json" "cloudflared_restarts")
     [ -n "$h_cf_rst" ] || h_cf_rst=0
+    cur_dom=$(tr -d ' \t\r\n' < "$BASE_DIR/tunnel.domain" 2>/dev/null || true)
+    if [ -n "$cur_dom" ] && [ -n "$h_dom" ] && [ "$h_dom" != "$cur_dom" ]; then
+        h_status=""
+    fi
     h_rel=$(rel_time "$h_checked")
 
     # 内存占用（MB）
@@ -1822,6 +1830,7 @@ page_restart_services(){
             printf 'domain=%s\nupdated=%s\n' "$new_dom" "$(date '+%Y-%m-%d %H:%M:%S')" > "$BASE_DIR/tunnel.meta.tmp" && mv -f "$BASE_DIR/tunnel.meta.tmp" "$BASE_DIR/tunnel.meta"
             node_line="vless://${uuid}@${new_dom}:443?encryption=none&security=tls&type=ws&host=${new_dom}&path=%2F${ws_path}#easynode"
             printf '%s\n' "$node_line" > "$BASE_DIR/node.txt.tmp" && mv -f "$BASE_DIR/node.txt.tmp" "$BASE_DIR/node.txt"
+            rm -f "$BASE_DIR/health.json"
             [ -x /usr/local/bin/easynode-opt-node ] && /usr/local/bin/easynode-opt-node >/dev/null 2>&1 || true
         fi
         echo -e "  ${GREEN}✓ 服务已重启，节点链接已同步新域名: ${new_dom}${RESET}"
