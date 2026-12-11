@@ -782,21 +782,36 @@ if [ "$LOCAL_CODE" != "404" ]; then
 fi
 
 CODE=""
-for i in 1 2 3; do
-    CODE=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 "https://$DOMAIN/" 2>/dev/null || true)
+for i in 1 2; do
+    CODE=$(curl -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://$DOMAIN/" 2>/dev/null || true)
     if [ "$CODE" = "404" ]; then
         VERIFY_OK=1
         break
     fi
-    if [ "$i" -eq 3 ]; then
-        CODE=$(curl -4 -s -o /dev/null -w '%{http_code}' --connect-timeout 3 --max-time 5 "https://$DOMAIN/" 2>/dev/null || true)
+    if [ "$i" -eq 2 ]; then
+        CODE=$(curl -4 -s -o /dev/null -w '%{http_code}' --connect-timeout 2 --max-time 3 "https://$DOMAIN/" 2>/dev/null || true)
         [ "$CODE" = "404" ] && VERIFY_OK=1
     else
-        sleep 2
+        sleep 1
     fi
 done
 
 if [ "$VERIFY_OK" -eq 1 ]; then
+    umask 077
+    cat > "$BASE_DIR/health.json.tmp" 2>/dev/null <<JSONEOF
+{
+  "checked": "$(date '+%Y-%m-%d %H:%M:%S%z')",
+  "status": "ok",
+  "domain": "$DOMAIN",
+  "xray_local_ok": 1,
+  "action": "install",
+  "xray_restarts": 0,
+  "cloudflared_restarts": 0,
+  "xray_mem_peak": 0,
+  "cloudflared_mem_peak": 0
+}
+JSONEOF
+    mv -f "$BASE_DIR/health.json.tmp" "$BASE_DIR/health.json" 2>/dev/null || true
     echo -e "  ${GREEN}✓ 链路校验通过${RESET}"
 else
     echo -e "  ${YELLOW}! 链路校验未通过（可能仍在建立中，可稍后在面板中检查）${RESET}"
@@ -1985,15 +2000,14 @@ step_prog "校验链路..."
 verify_tunnel
 if [ "$VERBOSE" -eq 0 ]; then
     [ -t 3 ] && printf '\r\033[K' >&3
-    if [ "$VERIFY_OK" -eq 1 ]; then
-        printf "  ${GREEN}✓${RESET} 环境  ${GREEN}✓${RESET} Xray  ${GREEN}✓${RESET} 隧道  ${GREEN}✓${RESET} 自愈守护  ${GREEN}✓${RESET} 链路校验\n" >&3
-    else
-        printf "  ${GREEN}✓${RESET} 环境  ${GREEN}✓${RESET} Xray  ${GREEN}✓${RESET} 隧道  ${GREEN}✓${RESET} 自愈守护  ${YELLOW}!${RESET} 链路校验\n" >&3
-    fi
     trap - EXIT
     exec 1>&3 3>&-
 else
     echo
+fi
+
+if [ -r /dev/tty ] && [ -w /dev/tty ] && [ "$VERBOSE" -eq 0 ]; then
+    exec /usr/local/bin/easynode </dev/tty
 fi
 
 if [ "$VERIFY_OK" -eq 1 ]; then
