@@ -16,16 +16,31 @@ if [ -z "${BASH_VERSION:-}" ]; then
 fi
 
 VERSION="1.3.3"
+VERBOSE=0
+ACTION_ARG=""
+for _arg in "$@"; do
+    case "$_arg" in
+        --verbose|-v) VERBOSE=1 ;;
+        *) [ -z "$ACTION_ARG" ] && ACTION_ARG="$_arg" ;;
+    esac
+done
 
 
 #############################################
-# 颜色
+# 颜色（非终端或 NO_COLOR 时关闭）
 #############################################
 
-RED="\033[31m"
-GREEN="\033[32m"
-YELLOW="\033[33m"
-RESET="\033[0m"
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    RED="\033[31m"
+    GREEN="\033[32m"
+    YELLOW="\033[33m"
+    RESET="\033[0m"
+else
+    RED=""
+    GREEN=""
+    YELLOW=""
+    RESET=""
+fi
 
 
 #############################################
@@ -33,6 +48,8 @@ RESET="\033[0m"
 #############################################
 
 BASE_DIR="/etc/easynode"
+INSTALL_LOG="/var/log/easynode-install.log"
+VERIFY_OK=0
 
 # SSH 断开保护：忽略挂断信号（SIGHUP），防止 SSH 断线导致脚本中断
 trap '' HUP
@@ -751,18 +768,21 @@ verify_tunnel(){
 echo "[6/6] 端到端链路校验"
 
 CODE=""
+VERIFY_OK=0
 for i in 1 2 3; do
     CODE=$(curl -s -o /dev/null -w '%{http_code}' --max-time 8 "https://$DOMAIN/" 2>/dev/null || true)
-    [ "$CODE" = "404" ] && break
+    if [ "$CODE" = "404" ]; then
+        VERIFY_OK=1
+        break
+    fi
     [ "$i" -lt 3 ] && sleep 5
 done
 
-if [ "$CODE" = "404" ]; then
-    echo -e "  ${GREEN}✓ 链路畅通（HTTP 404）${RESET}"
-    return 0
+if [ "$VERIFY_OK" -eq 1 ]; then
+    echo -e "  ${GREEN}✓ 链路校验通过${RESET}"
+else
+    echo -e "  ${YELLOW}! 链路校验未通过（可能仍在建立中，可稍后在面板中检查）${RESET}"
 fi
-
-echo -e "  ${YELLOW}⚠️ 校验未通过（期望 404，实际 ${CODE:-无响应}，新隧道可能仍在生效中）${RESET}"
 return 0
 }
 
@@ -1641,21 +1661,238 @@ render_main_panel(){
     echo
 }
 
+pause_back(){
+    echo
+    printf '  按回车返回...'
+    read -r _ || exit 0
+}
+
+copy_osc52(){
+    local text="$1" label="$2" b64=""
+    if [ -t 1 ] && [ "${TERM:-}" != "dumb" ] && command -v base64 >/dev/null 2>&1; then
+        b64=$(printf '%s' "$text" | base64 | tr -d '\r\n')
+        printf '\033]52;c;%s\a' "$b64"
+        echo -e "  ${GREEN}✓ ${label}已复制到剪贴板${RESET}"
+    else
+        echo -e "  ${YELLOW}终端不支持剪贴板写入，已直接显示（截图前请打码 UUID 和域名）：${RESET}"
+        echo "  $text"
+    fi
+}
+
+page_nodes(){
+    local init_mode tunnel_dom opt_dom direct_link opt_link sub qr_choice
+    tunnel_dom=$(tr -d ' \t\r\n' < "$BASE_DIR/tunnel.domain" 2>/dev/null || true)
+    [ -n "$tunnel_dom" ] || tunnel_dom="未知"
+    opt_dom=$(tr -d ' \t\r\n' < "$BASE_DIR/opt-domain" 2>/dev/null || echo "cf.090227.xyz")
+    [ -n "$opt_dom" ] || opt_dom="cf.090227.xyz"
+
+    direct_link=$(cat "$BASE_DIR/node.txt" 2>/dev/null || true)
+    opt_link=$(cat "$BASE_DIR/node-opt.txt" 2>/dev/null || true)
+
+    while true; do
+        [ -t 1 ] && clear 2>/dev/null || true
+        echo
+        echo "  [节点链接]"
+        echo
+        echo "  1. 直连节点   (默认使用，${tunnel_dom})"
+        echo "  2. 优选节点   (速度慢时换这个，${opt_dom})"
+        echo "  3. 显示二维码  (手机扫码导入)"
+        echo "  0. 返回主菜单"
+        echo
+        printf '❯ 请选择 [默认: 1]: '
+        read -r sub || exit 0
+        sub=${sub:-1}
+        case "$sub" in
+            0) return 0 ;;
+            1)
+                echo
+                if [ -n "$direct_link" ]; then
+                    copy_osc52 "$direct_link" "直连节点"
+                else
+                    echo -e "  ${RED}未找到直连节点文件 ($BASE_DIR/node.txt)${RESET}"
+                fi
+                pause_back
+                ;;
+            2)
+                echo
+                if [ -n "$opt_link" ]; then
+                    copy_osc52 "$opt_link" "优选节点"
+                else
+                    echo -e "  ${RED}未找到优选节点文件 ($BASE_DIR/node-opt.txt)${RESET}"
+                fi
+                pause_back
+                ;;
+            3)
+                echo
+                if ! command -v qrencode >/dev/null 2>&1; then
+                    echo -e "  ${YELLOW}未安装 qrencode，无法生成二维码。${RESET}"
+                    if command -v apt-get >/dev/null 2>&1; then
+                        echo "  安装命令: apt-get update && apt-get install -y qrencode"
+                    elif command -v apk >/dev/null 2>&1; then
+                        echo "  安装命令: apk add libqrencode-tools"
+                    fi
+                    pause_back
+                    continue
+                fi
+                printf '  生成哪个节点的二维码？[1=直连 / 2=优选，默认 1]: '
+                read -r qr_choice || exit 0
+                qr_choice=${qr_choice:-1}
+                echo
+                if [ "$qr_choice" = "2" ] && [ -n "$opt_link" ]; then
+                    qrencode -t ANSIUTF8 "$opt_link"
+                elif [ -n "$direct_link" ]; then
+                    qrencode -t ANSIUTF8 "$direct_link"
+                else
+                    echo -e "  ${RED}节点链接为空${RESET}"
+                fi
+                pause_back
+                ;;
+            *)
+                echo -e "  ${YELLOW}无效选择，请输入 0-3${RESET}"
+                sleep 1
+                ;;
+        esac
+    done
+}
+
+page_switch_opt(){
+    local cur_opt new_opt
+    cur_opt=$(tr -d ' \t\r\n' < "$BASE_DIR/opt-domain" 2>/dev/null || echo "cf.090227.xyz")
+    [ -n "$cur_opt" ] || cur_opt="cf.090227.xyz"
+    echo
+    echo "  [切换优选地址]"
+    echo "  当前优选地址: ${cur_opt}"
+    echo
+    printf '❯ 请输入新的优选域名或 IP（直接回车返回）: '
+    read -r new_opt || exit 0
+    new_opt=$(printf '%s' "$new_opt" | tr -d ' \t\r\n')
+    [ -n "$new_opt" ] || return 0
+
+    if [ ! -x /usr/local/bin/easynode-opt-node ]; then
+        echo -e "  ${RED}未找到 /usr/local/bin/easynode-opt-node${RESET}"
+        pause_back
+        return 1
+    fi
+
+    if /usr/local/bin/easynode-opt-node "$new_opt" >/dev/null 2>&1; then
+        echo -e "  ${GREEN}✓ 已切换优选地址为 ${new_opt}，node-opt.txt 已更新${RESET}"
+    else
+        echo -e "  ${RED}✗ 切换失败，请检查 /etc/easynode/info 与 node.txt${RESET}"
+    fi
+    pause_back
+}
+
+page_restart_services(){
+    local init_mode restart_at old_dom new_dom="" i uuid="" ws_path="" port="" node_line
+    init_mode=$(detect_init_mode)
+    old_dom=$(tr -d ' \t\r\n' < "$BASE_DIR/tunnel.domain" 2>/dev/null || true)
+
+    echo
+    echo "  [重启 Xray / 隧道]"
+    echo "  正在重启服务并等待新隧道域名..."
+
+    restart_at=$(date +"%Y-%m-%d %H:%M:%S")
+    if [ "$init_mode" = "systemd" ]; then
+        systemctl restart easynode-xray >/dev/null 2>&1 || true
+        systemctl restart easynode-cloudflared >/dev/null 2>&1 || true
+    elif [ "$init_mode" = "openrc" ]; then
+        [ -f /var/log/easynode-cloudflared.log ] && : > /var/log/easynode-cloudflared.log 2>/dev/null || true
+        rc-service easynode-xray restart >/dev/null 2>&1 || true
+        rc-service easynode-cloudflared restart >/dev/null 2>&1 || true
+    else
+        echo -e "  ${RED}未检测到 systemd 或 OpenRC${RESET}"
+        pause_back
+        return 1
+    fi
+
+    for i in 1 2 3 4 5 6; do
+        sleep 3
+        if [ "$init_mode" = "systemd" ] && command -v journalctl >/dev/null 2>&1; then
+            new_dom=$(journalctl -u easynode-cloudflared --since "$restart_at" -n 200 --no-pager 2>/dev/null \
+                | grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' | tail -n1 || true)
+        elif [ -f /var/log/easynode-cloudflared.log ]; then
+            new_dom=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' /var/log/easynode-cloudflared.log 2>/dev/null | tail -n1 || true)
+        fi
+        new_dom=${new_dom#https://}
+        if [ -n "$new_dom" ] && [ "$new_dom" != "$old_dom" ]; then
+            break
+        fi
+    done
+
+    if [ -n "$new_dom" ] && [ -f "$BASE_DIR/info" ]; then
+        # shellcheck disable=SC1090
+        . "$BASE_DIR/info"
+        uuid="${UUID:-}"
+        ws_path="${WS_PATH:-}"
+        if [ -n "$uuid" ] && [ -n "$ws_path" ]; then
+            umask 077
+            printf '%s\n' "$new_dom" > "$BASE_DIR/tunnel.domain.tmp" && mv -f "$BASE_DIR/tunnel.domain.tmp" "$BASE_DIR/tunnel.domain"
+            printf 'domain=%s\nupdated=%s\n' "$new_dom" "$(date '+%Y-%m-%d %H:%M:%S')" > "$BASE_DIR/tunnel.meta.tmp" && mv -f "$BASE_DIR/tunnel.meta.tmp" "$BASE_DIR/tunnel.meta"
+            node_line="vless://${uuid}@${new_dom}:443?encryption=none&security=tls&type=ws&host=${new_dom}&path=%2F${ws_path}#easynode"
+            printf '%s\n' "$node_line" > "$BASE_DIR/node.txt.tmp" && mv -f "$BASE_DIR/node.txt.tmp" "$BASE_DIR/node.txt"
+            [ -x /usr/local/bin/easynode-opt-node ] && /usr/local/bin/easynode-opt-node >/dev/null 2>&1 || true
+        fi
+        echo -e "  ${GREEN}✓ 服务已重启，节点链接已同步新域名: ${new_dom}${RESET}"
+    else
+        echo -e "  ${YELLOW}! 服务已重启，新隧道域名仍在建立中（稍后将由守护自动同步）${RESET}"
+    fi
+    pause_back
+}
+
+page_logs(){
+    local init_mode h_status h_checked h_action h_xr h_cf t1 t2 t3
+    init_mode=$(detect_init_mode)
+    [ -t 1 ] && clear 2>/dev/null || true
+    echo
+    echo "  [自愈记录与日志]"
+    echo
+    if [ -f "$BASE_DIR/health.json" ]; then
+        h_status=$(json_val "$BASE_DIR/health.json" "status")
+        h_checked=$(json_val "$BASE_DIR/health.json" "checked")
+        h_action=$(json_val "$BASE_DIR/health.json" "action")
+        h_xr=$(json_val "$BASE_DIR/health.json" "xray_restarts")
+        h_cf=$(json_val "$BASE_DIR/health.json" "cloudflared_restarts")
+        echo "  最近体检: ${h_checked:-未知} | 结果: ${h_status:-未知} | 动作: ${h_action:-none}"
+        echo "  累计重启: Xray ${h_xr:-0} 次 | Cloudflared ${h_cf:-0} 次"
+    else
+        echo "  尚无体检记录 (/etc/easynode/health.json 未生成)"
+    fi
+
+    if [ "$init_mode" = "systemd" ]; then
+        is_unit_active "easynode-watchdog.timer" "systemd" && t1="正常" || t1="停止"
+        is_unit_active "easynode-health.timer" "systemd" && t2="正常" || t2="停止"
+        is_unit_active "easynode-opt-node.timer" "systemd" && t3="正常" || t3="停止"
+    elif [ "$init_mode" = "openrc" ]; then
+        is_unit_active "easynode-watchdog" "openrc" && t1="正常" || t1="停止"
+        is_unit_active "easynode-health" "openrc" && t2="正常" || t2="停止"
+        is_unit_active "easynode-opt-node" "openrc" && t3="正常" || t3="停止"
+    else
+        t1="未知"; t2="未知"; t3="未知"
+    fi
+    echo "  定时器状态: watchdog(${t1}) · health(${t2}) · opt-node(${t3})"
+    echo
+    echo "  [最近服务日志]"
+    if [ "$init_mode" = "systemd" ] && command -v journalctl >/dev/null 2>&1; then
+        journalctl -u easynode-xray -u easynode-cloudflared -n 15 --no-pager 2>/dev/null | sed 's/^/  /'
+    elif [ -f /var/log/easynode-cloudflared.log ]; then
+        tail -n 15 /var/log/easynode-cloudflared.log 2>/dev/null | sed 's/^/  /'
+    else
+        echo "  暂无可用日志"
+    fi
+    pause_back
+}
+
 while true; do
     render_main_panel
     printf '❯ 请输入编号 [默认: 1]: '
     read -r choice || exit 0
     choice=${choice:-1}
     case "$choice" in
-        0)
-            exit 0
-            ;;
-        1|2|3|4)
-            echo
-            echo "  [子页面 ${choice} 即将补充，请先确认主面板边框与显示是否对齐]"
-            printf '  按回车返回主菜单...'
-            read -r _ || exit 0
-            ;;
+        0) exit 0 ;;
+        1) page_nodes ;;
+        2) page_switch_opt ;;
+        3) page_restart_services ;;
+        4) page_logs ;;
         *)
             echo -e "  ${YELLOW}无效编号，请输入 0-4${RESET}"
             sleep 1
@@ -1673,14 +1910,22 @@ echo -e "  ${GREEN}✓ 终端面板已安装 (/usr/local/bin/easynode)${RESET}"
 #############################################
 
 main(){
-show_logo
 check_root
+exec 3>&1
+if [ "$VERBOSE" -eq 0 ]; then
+    : > "$INSTALL_LOG" 2>/dev/null || INSTALL_LOG="/tmp/easynode-install.log"
+    exec 1>>"$INSTALL_LOG"
+    trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo >&3; echo -e "${RED}✗ 部署中断（详情见 ${INSTALL_LOG}，或加 --verbose 重跑）${RESET}" >&3; fi' EXIT
+else
+    show_logo
+fi
+
 detect_os
 detect_arch
 detect_init
 
 if [ "$INIT" = "none" ]; then
-    echo -e "${RED}未检测到 systemd 或 OpenRC，无法创建系统服务，退出${RESET}"
+    echo -e "${RED}未检测到 systemd 或 OpenRC，无法创建系统服务，退出${RESET}" >&3
     exit 1
 fi
 
@@ -1690,44 +1935,51 @@ ensure_swap
 install_dependencies
 breathe
 prepare_directory
+[ "$VERBOSE" -eq 0 ] && printf "  ${GREEN}✓${RESET} 环境" >&3
+
 install_xray
 breathe
 generate_xray_config
 create_service
+[ "$VERBOSE" -eq 0 ] && printf "  ${GREEN}✓${RESET} Xray" >&3
+
 install_cloudflared
 breathe
 create_cloudflared_service
 get_tunnel_domain
 generate_node
+[ "$VERBOSE" -eq 0 ] && printf "  ${GREEN}✓${RESET} 隧道" >&3
+
 install_watchdog
 install_health_guard
 install_opt_node
 install_panel
+[ "$VERBOSE" -eq 0 ] && printf "  ${GREEN}✓${RESET} 自愈守护" >&3
+
 verify_tunnel
-
-OPT_NODE_LINE=$(cat "$BASE_DIR/node-opt.txt" 2>/dev/null || true)
-
-echo
-echo "----------------------------------------"
-echo -e "${GREEN}部署完成${RESET}"
-echo
-echo "直连节点 (/etc/easynode/node.txt):"
-echo "  $NODE"
-if [ -n "$OPT_NODE_LINE" ]; then
-echo
-echo "优选节点 (/etc/easynode/node-opt.txt):"
-echo "  $OPT_NODE_LINE"
-fi
-echo
-echo "常用命令:"
-echo "  切换优选 IP/域名 : easynode-opt-node <优选域名或IP>"
-echo "  查看自愈状态     : cat /etc/easynode/health.json"
-if [ "$INIT" = "openrc" ]; then
-echo "  查看服务状态     : rc-service easynode-xray status && rc-service easynode-cloudflared status"
+if [ "$VERBOSE" -eq 0 ]; then
+    if [ "$VERIFY_OK" -eq 1 ]; then
+        printf "  ${GREEN}✓${RESET} 链路校验\n" >&3
+    else
+        printf "  ${YELLOW}!${RESET} 链路校验\n" >&3
+    fi
+    trap - EXIT
+    exec 1>&3 3>&-
 else
-echo "  查看服务状态     : systemctl status easynode-xray easynode-cloudflared"
+    echo
 fi
-echo "----------------------------------------"
+
+if [ "$VERIFY_OK" -eq 1 ]; then
+    echo -e "${GREEN}部署完成。${RESET}输入 ${GREEN}easynode${RESET} 打开面板，选 1 复制节点链接。"
+else
+    echo -e "${YELLOW}部署完成，但链路校验未通过${RESET}"
+    echo "可能原因：Cloudflare 临时隧道仍在建立中，或本机出站网络受限。"
+    if [ "$INIT" = "openrc" ]; then
+        echo "排查命令：rc-service easynode-xray status && rc-service easynode-cloudflared status && tail -n 20 /var/log/easynode-cloudflared.log"
+    else
+        echo "排查命令：systemctl status easynode-xray easynode-cloudflared && journalctl -u easynode-cloudflared -n 20 --no-pager"
+    fi
+fi
 }
 
 
@@ -1856,7 +2108,7 @@ echo "  cat $BASE_DIR/health.json"
 # 所以任何"能拦住 source"的判断都会同时拦住正常执行。这个守卫不要再加了。
 #############################################
 
-case "${1:-}" in
+case "${ACTION_ARG:-}" in
     uninstall|remove|delete)
         uninstall
         ;;
