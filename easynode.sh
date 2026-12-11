@@ -1696,10 +1696,18 @@ page_nodes(){
         [ -t 1 ] && clear 2>/dev/null || true
         echo
         echo "  [节点链接]"
+        if [ -n "$direct_link" ]; then
+            printf '\n直连节点：\n'
+            printf '%b%s%b\n' "$HL_DIRECT" "$direct_link" "$HL_RESET"
+        fi
+        if [ -n "$opt_link" ]; then
+            printf '\n优选节点：\n'
+            printf '%b%s%b\n' "$HL_OPT" "$opt_link" "$HL_RESET"
+        fi
         echo
-        echo "  1. 直连节点   (默认使用，${tunnel_dom})"
-        echo "  2. 优选节点   (速度慢时换这个，${opt_dom})"
-        echo "  3. 显示二维码  (手机扫码导入)"
+        echo "  1. 复制直连节点   (默认使用，${tunnel_dom})"
+        echo "  2. 复制优选节点   (速度慢时换这个，${opt_dom})"
+        echo "  3. 显示二维码     (手机扫码导入)"
         echo "  0. 返回主菜单"
         echo
         printf '❯ 请选择 [默认: 1]: '
