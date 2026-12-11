@@ -1636,12 +1636,9 @@ render_main_panel(){
     box_line "$(pad "  内存      : ${mem_str}" 30)优选地址  : ${opt_dom}"
     box_line "$(pad "  自愈守护  : ${guard_str}" 30)域名变更  : ${dom_rel}"
     box_bottom
-    echo "  1. 部署 / 更新节点        · 安装或更新 Xray 与隧道"
-    echo "  2. 查看 / 复制链接        · 直连节点 · 优选节点 · 二维码"
-    echo "  3. 切换优选地址           · 更换优选域名或 IP"
-    echo "  4. 重启 Xray / 隧道       · 重启服务并同步新域名"
-    echo "  5. 自愈记录与日志         · 健康状态与最近 5 条日志"
-    echo "  6. 卸载清理               · 移除所有服务与配置"
+    printf '%s%s\n' "$(pad '  1. 部署 / 更新节点' 31)" "4. 重启 Xray / 隧道"
+    printf '%s%s\n' "$(pad '  2. 查看 / 复制链接' 31)" "5. 自愈记录与日志"
+    printf '%s%s\n' "$(pad '  3. 切换优选地址' 31)" "6. 卸载清理"
     echo "  0. 退出"
     if [ "$is_error" -eq 1 ]; then
         echo
