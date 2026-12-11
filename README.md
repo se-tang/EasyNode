@@ -20,14 +20,11 @@
 以 `root` 执行（Alpine 需先 `apk add bash`）：
 
 ```bash
-# 部署 / 更新（保留原有 UUID、端口与路径，仅刷新隧道与组件）
+# 打开交互式终端面板（首次自动安装快捷指令 ea，之后直接输入 ea 即可打开）
 curl -fsSL https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh | bash
 
-# 切换优选域名 / IP（默认 cf.090227.xyz，已配每 5 分钟自动同步隧道域名）
-/usr/local/bin/easynode-opt-node cf.090227.xyz
-
-# 卸载清理（移除服务、二进制、配置与自动创建的 swap）
-curl -fsSL https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh | bash -s -- uninstall
+# 日常唤出面板（部署 / 复制节点 / 切换优选 / 重启 / 日志 / 卸载）
+ea
 ```
 
 部署后生成两份节点链接：

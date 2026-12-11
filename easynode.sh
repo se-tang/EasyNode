@@ -1380,7 +1380,7 @@ fi
 #############################################
 
 install_panel(){
-cat > /usr/local/bin/easynode <<'PEOF'
+cat > /usr/local/bin/ea <<'PEOF'
 #!/bin/bash
 # EasyNode 终端管理面板（纯 bash，只读现有文件与服务状态，用完即退出）
 
@@ -1913,8 +1913,8 @@ page_deploy(){
         echo -e "  ${RED}✗ 部署失败，请查看 /var/log/easynode-install.log${RESET}"
     fi
     pause_back
-    if [ -x /usr/local/bin/easynode ] && [ -r /dev/tty ]; then
-        exec /usr/local/bin/easynode </dev/tty
+    if [ -x /usr/local/bin/ea ] && [ -r /dev/tty ]; then
+        exec /usr/local/bin/ea </dev/tty
     fi
 }
 
@@ -1955,8 +1955,9 @@ while true; do
     esac
 done
 PEOF
-chmod 755 /usr/local/bin/easynode
-echo -e "  ${GREEN}✓ 终端面板已安装 (/usr/local/bin/easynode)${RESET}"
+chmod 755 /usr/local/bin/ea
+ln -sf /usr/local/bin/ea /usr/local/bin/easynode
+echo -e "  ${GREEN}✓ 终端面板已安装 (快捷指令: ea)${RESET}"
 }
 
 
@@ -2029,14 +2030,14 @@ else
 fi
 
 if [ "$NO_PANEL" -eq 0 ] && [ -r /dev/tty ] && [ -w /dev/tty ] && [ "$VERBOSE" -eq 0 ]; then
-    exec /usr/local/bin/easynode </dev/tty
+    exec /usr/local/bin/ea </dev/tty
 fi
 
 if [ "$VERIFY_OK" -eq 1 ]; then
     if [ "$NO_PANEL" -eq 1 ]; then
         echo -e "  ${GREEN}✓ 部署完成，链路校验通过${RESET}"
     else
-        echo -e "${GREEN}部署完成。${RESET}输入 ${GREEN}easynode${RESET} 打开面板。"
+        echo -e "${GREEN}部署完成。${RESET}输入 ${GREEN}ea${RESET} 打开面板。"
     fi
 else
     echo -e "${YELLOW}部署完成，但链路校验未通过${RESET}"
@@ -2109,7 +2110,7 @@ pkill -f "/usr/local/bin/cloudflared" >/dev/null 2>&1 || true
 rm -f /usr/local/bin/xray /usr/local/bin/cloudflared
 rm -f /usr/local/bin/easynode-watchdog /usr/local/bin/easynode-watchdog-loop
 rm -f /usr/local/bin/easynode-health /usr/local/bin/easynode-health-loop
-rm -f /usr/local/bin/easynode-opt-node /usr/local/bin/easynode-opt-node-loop /usr/local/bin/easynode
+rm -f /usr/local/bin/easynode-opt-node /usr/local/bin/easynode-opt-node-loop /usr/local/bin/easynode /usr/local/bin/ea
 rm -rf /var/lib/easynode-cloudflared
 rm -f /var/log/easynode-cloudflared.log
 
@@ -2179,9 +2180,9 @@ open_panel_only(){
 check_root
 install_panel >/dev/null
 if [ -r /dev/tty ] && [ -w /dev/tty ]; then
-    exec /usr/local/bin/easynode </dev/tty
+    exec /usr/local/bin/ea </dev/tty
 else
-    echo -e "${GREEN}EasyNode 面板已就绪。${RESET}输入 ${GREEN}easynode${RESET} 打开面板。"
+    echo -e "${GREEN}EasyNode 面板已就绪。${RESET}输入 ${GREEN}ea${RESET} 打开面板。"
 fi
 }
 
