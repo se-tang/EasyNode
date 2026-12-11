@@ -1308,6 +1308,367 @@ fi
 
 
 #############################################
+# 安装终端控制面板（easynode 命令）
+#############################################
+
+install_panel(){
+cat > /usr/local/bin/easynode <<'PEOF'
+#!/bin/bash
+# EasyNode 终端管理面板（纯 bash，只读现有文件与服务状态，用完即退出）
+
+set -u
+
+BASE_DIR="/etc/easynode"
+VERSION="1.3.3"
+BOX_W=58
+
+# 颜色：仅绿/黄/红；非终端或 NO_COLOR 时关闭
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+    GREEN=$'\033[32m'
+    YELLOW=$'\033[33m'
+    RED=$'\033[31m'
+    RESET=$'\033[0m'
+else
+    GREEN=""
+    YELLOW=""
+    RED=""
+    RESET=""
+fi
+
+# 计算纯文本（去除 ANSI 转义后）的终端显示宽度，并支持按最大宽度截断
+# 规则：ASCII / 常见符号 1 列，CJK / 全角字符 2 列；不依赖外部 wcwidth 工具
+strip_ansi(){
+    local s="$1" out="" i=0 n=${#1} ch
+    local old_lc="${LC_ALL:-}"
+    LC_ALL=C
+    n=${#s}
+    while [ "$i" -lt "$n" ]; do
+        ch="${s:$i:1}"
+        if [ "$ch" = $'\033' ] && [ $((i + 1)) -lt "$n" ] && [ "${s:$((i+1)):1}" = "[" ]; then
+            i=$((i + 2))
+            while [ "$i" -lt "$n" ]; do
+                ch="${s:$i:1}"
+                i=$((i + 1))
+                case "$ch" in
+                    [A-Za-z]) break ;;
+                esac
+            done
+        else
+            out+="$ch"
+            i=$((i + 1))
+        fi
+    done
+    if [ -n "$old_lc" ]; then LC_ALL="$old_lc"; else unset LC_ALL; fi
+    printf '%s' "$out"
+}
+
+char_width(){
+    local cp="$1"
+    if [ "$cp" -ge 4352 ] && [ "$cp" -le 4447 ]; then echo 2; return; fi       # Hangul Jamo
+    if [ "$cp" -ge 11904 ] && [ "$cp" -le 42191 ]; then echo 2; return; fi     # CJK / Kana / Bopomofo / Yi
+    if [ "$cp" -ge 44032 ] && [ "$cp" -le 55215 ]; then echo 2; return; fi     # Hangul Syllables
+    if [ "$cp" -ge 63744 ] && [ "$cp" -le 64255 ]; then echo 2; return; fi     # CJK Compat
+    if [ "$cp" -ge 65040 ] && [ "$cp" -le 65135 ]; then echo 2; return; fi     # Vertical / Small forms
+    if [ "$cp" -ge 65280 ] && [ "$cp" -le 65376 ]; then echo 2; return; fi     # Fullwidth ASCII / Punct
+    if [ "$cp" -ge 65504 ] && [ "$cp" -le 65510 ]; then echo 2; return; fi     # Fullwidth Symbols
+    if [ "$cp" -ge 131072 ] && [ "$cp" -le 262143 ]; then echo 2; return; fi   # CJK Ext B+
+    echo 1
+}
+
+disp_width(){
+    local s="$1" w=0 i=0 n b1 b2 b3 b4 cp cw
+    local old_lc="${LC_ALL:-}"
+    LC_ALL=C
+    n=${#s}
+    while [ "$i" -lt "$n" ]; do
+        printf -v b1 '%d' "'${s:$i:1}" 2>/dev/null || b1=0
+        if [ "$b1" -eq 27 ] && [ $((i + 1)) -lt "$n" ] && [ "${s:$((i+1)):1}" = "[" ]; then
+            i=$((i + 2))
+            while [ "$i" -lt "$n" ]; do
+                local c="${s:$i:1}"
+                i=$((i + 1))
+                case "$c" in [A-Za-z]) break ;; esac
+            done
+            continue
+        fi
+        if [ "$b1" -lt 128 ]; then
+            w=$((w + 1))
+            i=$((i + 1))
+        elif [ "$b1" -lt 224 ] && [ $((i + 1)) -lt "$n" ]; then
+            w=$((w + 1))
+            i=$((i + 2))
+        elif [ "$b1" -lt 240 ] && [ $((i + 2)) -lt "$n" ]; then
+            printf -v b2 '%d' "'${s:$((i+1)):1}" 2>/dev/null || b2=128
+            printf -v b3 '%d' "'${s:$((i+2)):1}" 2>/dev/null || b3=128
+            cp=$(( ((b1 & 15) << 12) | ((b2 & 63) << 6) | (b3 & 63) ))
+            cw=$(char_width "$cp")
+            w=$((w + cw))
+            i=$((i + 3))
+        elif [ $((i + 3)) -lt "$n" ]; then
+            printf -v b2 '%d' "'${s:$((i+1)):1}" 2>/dev/null || b2=128
+            printf -v b3 '%d' "'${s:$((i+2)):1}" 2>/dev/null || b3=128
+            printf -v b4 '%d' "'${s:$((i+3)):1}" 2>/dev/null || b4=128
+            cp=$(( ((b1 & 7) << 18) | ((b2 & 63) << 12) | ((b3 & 63) << 6) | (b4 & 63) ))
+            cw=$(char_width "$cp")
+            w=$((w + cw))
+            i=$((i + 4))
+        else
+            w=$((w + 1))
+            i=$((i + 1))
+        fi
+    done
+    if [ -n "$old_lc" ]; then LC_ALL="$old_lc"; else unset LC_ALL; fi
+    echo "$w"
+}
+
+# 将字符串（可含 ANSI 颜色）按目标显示宽度截断并右侧补空格
+pad(){
+    local s="$1" target="$2" out="" w=0 i=0 n b1 b2 b3 b4 cp cw has_ansi=0
+    local old_lc="${LC_ALL:-}"
+    LC_ALL=C
+    n=${#s}
+    while [ "$i" -lt "$n" ]; do
+        printf -v b1 '%d' "'${s:$i:1}" 2>/dev/null || b1=0
+        if [ "$b1" -eq 27 ] && [ $((i + 1)) -lt "$n" ] && [ "${s:$((i+1)):1}" = "[" ]; then
+            local seq=$'\033['
+            i=$((i + 2))
+            while [ "$i" -lt "$n" ]; do
+                local c="${s:$i:1}"
+                seq+="$c"
+                i=$((i + 1))
+                case "$c" in [A-Za-z]) break ;; esac
+            done
+            out+="$seq"
+            has_ansi=1
+            continue
+        fi
+        local clen=1 cw=1
+        if [ "$b1" -lt 128 ]; then
+            clen=1; cw=1
+        elif [ "$b1" -lt 224 ] && [ $((i + 1)) -lt "$n" ]; then
+            clen=2; cw=1
+        elif [ "$b1" -lt 240 ] && [ $((i + 2)) -lt "$n" ]; then
+            clen=3
+            printf -v b2 '%d' "'${s:$((i+1)):1}" 2>/dev/null || b2=128
+            printf -v b3 '%d' "'${s:$((i+2)):1}" 2>/dev/null || b3=128
+            cp=$(( ((b1 & 15) << 12) | ((b2 & 63) << 6) | (b3 & 63) ))
+            cw=$(char_width "$cp")
+        elif [ $((i + 3)) -lt "$n" ]; then
+            clen=4
+            printf -v b2 '%d' "'${s:$((i+1)):1}" 2>/dev/null || b2=128
+            printf -v b3 '%d' "'${s:$((i+2)):1}" 2>/dev/null || b3=128
+            printf -v b4 '%d' "'${s:$((i+3)):1}" 2>/dev/null || b4=128
+            cp=$(( ((b1 & 7) << 18) | ((b2 & 63) << 12) | ((b3 & 63) << 6) | (b4 & 63) ))
+            cw=$(char_width "$cp")
+        fi
+        if [ $((w + cw)) -gt "$target" ]; then
+            break
+        fi
+        out+="${s:$i:$clen}"
+        w=$((w + cw))
+        i=$((i + clen))
+    done
+    if [ -n "$old_lc" ]; then LC_ALL="$old_lc"; else unset LC_ALL; fi
+    [ "$has_ansi" -eq 1 ] && out+="$RESET"
+    local pad_n=$((target - w))
+    if [ "$pad_n" -gt 0 ]; then
+        printf '%s%*s' "$out" "$pad_n" ""
+    else
+        printf '%s' "$out"
+    fi
+}
+
+box_top(){    printf '╭──────────────────────────────────────────────────────────╮\n'; }
+box_sep(){    printf '├──────────────────────────────────────────────────────────┤\n'; }
+box_bottom(){ printf '╰──────────────────────────────────────────────────────────╯\n'; }
+box_line(){   printf '│%s│\n' "$(pad "$1" "$BOX_W")"; }
+
+detect_init_mode(){
+    if command -v systemctl >/dev/null 2>&1; then
+        echo "systemd"
+    elif command -v rc-service >/dev/null 2>&1; then
+        echo "openrc"
+    else
+        echo "none"
+    fi
+}
+
+is_unit_active(){
+    local unit="$1" mode="$2"
+    if [ "$mode" = "systemd" ]; then
+        systemctl is-active --quiet "$unit" 2>/dev/null
+    elif [ "$mode" = "openrc" ]; then
+        rc-service "$unit" status >/dev/null 2>&1
+    else
+        return 1
+    fi
+}
+
+rel_time(){
+    local ts_str="$1" ts now diff
+    [ -n "$ts_str" ] || { echo "未知"; return; }
+    ts=$(date -d "$ts_str" +%s 2>/dev/null || true)
+    [ -n "$ts" ] || { echo "未知"; return; }
+    now=$(date +%s)
+    diff=$((now - ts))
+    [ "$diff" -lt 0 ] && diff=0
+    if [ "$diff" -lt 60 ]; then
+        echo "${diff} 秒前"
+    elif [ "$diff" -lt 3600 ]; then
+        echo "$((diff / 60)) 分钟前"
+    elif [ "$diff" -lt 86400 ]; then
+        echo "$((diff / 3600)) 小时前"
+    else
+        echo "$((diff / 86400)) 天前"
+    fi
+}
+
+json_val(){
+    local file="$1" key="$2"
+    [ -f "$file" ] || return 0
+    sed -n "s/^[[:space:]]*\"${key}\"[[:space:]]*:[[:space:]]*\"\?\([^\",}]*\)\"\?.*/\1/p" "$file" 2>/dev/null | head -n1
+}
+
+render_main_panel(){
+    local init_mode xray_ok=0 cf_ok=0
+    init_mode=$(detect_init_mode)
+
+    is_unit_active "easynode-xray" "$init_mode" && xray_ok=1
+    is_unit_active "easynode-cloudflared" "$init_mode" && cf_ok=1
+
+    # 读取健康状态
+    local h_status h_checked h_cf_rst h_rel
+    h_status=$(json_val "$BASE_DIR/health.json" "status")
+    h_checked=$(json_val "$BASE_DIR/health.json" "checked")
+    h_cf_rst=$(json_val "$BASE_DIR/health.json" "cloudflared_restarts")
+    [ -n "$h_cf_rst" ] || h_cf_rst=0
+    h_rel=$(rel_time "$h_checked")
+
+    # 内存占用（MB）
+    local mem_total=0 mem_avail=0 mem_used=0 mem_pct=0 mem_color="$GREEN" mem_str="未知"
+    if [ -r /proc/meminfo ]; then
+        mem_total=$(awk '/^MemTotal:/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)
+        mem_avail=$(awk '/^MemAvailable:/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)
+        if [ "$mem_avail" -eq 0 ]; then
+            mem_avail=$(awk '/^MemFree:/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)
+        fi
+        if [ "$mem_total" -gt 0 ]; then
+            mem_used=$((mem_total - mem_avail))
+            [ "$mem_used" -lt 0 ] && mem_used=0
+            mem_pct=$((mem_used * 100 / mem_total))
+            if [ "$mem_pct" -gt 90 ]; then
+                mem_color="$RED"
+            elif [ "$mem_pct" -gt 70 ]; then
+                mem_color="$YELLOW"
+            fi
+            mem_str="${mem_color}${mem_used} / ${mem_total} MB${RESET}"
+        fi
+    fi
+
+    # 优选地址
+    local opt_dom="cf.090227.xyz"
+    if [ -f "$BASE_DIR/opt-domain" ]; then
+        opt_dom=$(tr -d ' \t\r\n' < "$BASE_DIR/opt-domain" 2>/dev/null || echo "cf.090227.xyz")
+        [ -n "$opt_dom" ] || opt_dom="cf.090227.xyz"
+    fi
+
+    # 自愈守护定时器数量
+    local timer_ok=0 guard_str
+    if [ "$init_mode" = "systemd" ]; then
+        is_unit_active "easynode-watchdog.timer" "systemd" && timer_ok=$((timer_ok + 1))
+        is_unit_active "easynode-health.timer" "systemd" && timer_ok=$((timer_ok + 1))
+        is_unit_active "easynode-opt-node.timer" "systemd" && timer_ok=$((timer_ok + 1))
+    elif [ "$init_mode" = "openrc" ]; then
+        is_unit_active "easynode-watchdog" "openrc" && timer_ok=$((timer_ok + 1))
+        is_unit_active "easynode-health" "openrc" && timer_ok=$((timer_ok + 1))
+        is_unit_active "easynode-opt-node" "openrc" && timer_ok=$((timer_ok + 1))
+    fi
+    if [ "$timer_ok" -eq 3 ]; then
+        guard_str="${GREEN}3 个定时器正常${RESET}"
+    elif [ "$timer_ok" -gt 0 ]; then
+        guard_str="${YELLOW}${timer_ok}/3 个定时器正常${RESET}"
+    else
+        guard_str="${RED}守护未运行${RESET}"
+    fi
+
+    # 域名变更时间
+    local dom_updated="" dom_rel="未知"
+    if [ -f "$BASE_DIR/tunnel.meta" ]; then
+        dom_updated=$(sed -n 's/^updated=//p' "$BASE_DIR/tunnel.meta" 2>/dev/null | head -n1)
+        dom_rel=$(rel_time "$dom_updated")
+    fi
+
+    # 顶部状态行（正常 / 等待 / 异常）
+    local status_line="" is_error=0
+    local xray_str cf_str
+    [ "$xray_ok" -eq 1 ] && xray_str="${GREEN}运行中${RESET}" || xray_str="${RED}已停止${RESET}"
+
+    if [ "$xray_ok" -eq 1 ] && [ "$cf_ok" -eq 1 ] && [ "$h_status" = "ok" ]; then
+        cf_str="${GREEN}在线${RESET}"
+        status_line="  ${GREEN}✓ 运行正常${RESET}   隧道在线 · 链路校验通过 · ${h_rel}"
+    elif [ "$xray_ok" -eq 1 ] && [ "$cf_ok" -eq 1 ] && [ -z "$h_status" ]; then
+        cf_str="${YELLOW}校验中${RESET}"
+        status_line="  ${YELLOW}! 链路校验中${RESET}   隧道刚创建，等待首次体检"
+    else
+        is_error=1
+        [ "$cf_ok" -eq 1 ] && cf_str="${RED}无响应${RESET}" || cf_str="${RED}已停止${RESET}"
+        if [ "$h_cf_rst" -gt 0 ]; then
+            status_line="  ${RED}✗ 隧道无响应${RESET}   已自动恢复 ${h_cf_rst} 次仍失败"
+        else
+            status_line="  ${RED}✗ 隧道无响应${RESET}   服务或链路异常，请排查"
+        fi
+    fi
+
+    [ -t 1 ] && clear 2>/dev/null || true
+    box_top
+    box_line "    EasyNode v${VERSION} :: NAT VPS 一键节点面板"
+    box_sep
+    box_line "$status_line"
+    box_sep
+    box_line "$(pad "  Xray      : ${xray_str}" 32)隧道      : ${cf_str}"
+    box_line "$(pad "  内存      : ${mem_str}" 32)优选地址  : ${opt_dom}"
+    box_line "$(pad "  自愈守护  : ${guard_str}" 32)域名变更  : ${dom_rel}"
+    box_bottom
+    echo "  1. 查看 / 复制节点链接      (直连 · 优选)"
+    echo "  2. 切换优选地址             (换成其他域名或 IP)"
+    echo "  3. 重启 Xray / 隧道"
+    echo "  4. 自愈记录与日志"
+    echo "  0. 退出"
+    if [ "$is_error" -eq 1 ]; then
+        echo
+        echo -e "  ${RED}建议：选 3 重启隧道；仍失败请选 4 查看日志${RESET}"
+    fi
+    echo
+}
+
+while true; do
+    render_main_panel
+    printf '❯ 请输入编号 [默认: 1]: '
+    read -r choice || exit 0
+    choice=${choice:-1}
+    case "$choice" in
+        0)
+            exit 0
+            ;;
+        1|2|3|4)
+            echo
+            echo "  [子页面 ${choice} 即将补充，请先确认主面板边框与显示是否对齐]"
+            printf '  按回车返回主菜单...'
+            read -r _ || exit 0
+            ;;
+        *)
+            echo -e "  ${YELLOW}无效编号，请输入 0-4${RESET}"
+            sleep 1
+            ;;
+    esac
+done
+PEOF
+chmod 755 /usr/local/bin/easynode
+echo -e "  ${GREEN}✓ 终端面板已安装 (/usr/local/bin/easynode)${RESET}"
+}
+
+
+#############################################
 # 主流程
 #############################################
 
@@ -1341,6 +1702,7 @@ generate_node
 install_watchdog
 install_health_guard
 install_opt_node
+install_panel
 verify_tunnel
 
 OPT_NODE_LINE=$(cat "$BASE_DIR/node-opt.txt" 2>/dev/null || true)
@@ -1428,7 +1790,7 @@ pkill -f "/usr/local/bin/cloudflared" >/dev/null 2>&1 || true
 rm -f /usr/local/bin/xray /usr/local/bin/cloudflared
 rm -f /usr/local/bin/easynode-watchdog /usr/local/bin/easynode-watchdog-loop
 rm -f /usr/local/bin/easynode-health /usr/local/bin/easynode-health-loop
-rm -f /usr/local/bin/easynode-opt-node /usr/local/bin/easynode-opt-node-loop
+rm -f /usr/local/bin/easynode-opt-node /usr/local/bin/easynode-opt-node-loop /usr/local/bin/easynode
 rm -rf /var/lib/easynode-cloudflared
 rm -f /var/log/easynode-cloudflared.log
 
