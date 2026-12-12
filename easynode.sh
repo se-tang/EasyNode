@@ -1526,7 +1526,7 @@ fi
 install_panel(){
 write_managed /usr/local/bin/ea 755 <<'PEOF'
 #!/bin/bash
-# EasyNode 终端管理面板（纯 bash，只读现有文件与服务状态，用完即退出）
+# EasyNode 终端管理面板（纯 Bash，按需检查管理脚本更新）
 
 set -u
 
@@ -1749,6 +1749,7 @@ render_main_panel(){
 
     panel_start
     pair "${BOLD}${PINK}EasyNode${RESET}    ${state}" 22 "${MUTED}${detail}${RESET}"
+    pu_line "$PANEL_W"
     rule
     pair "${MUTED}Xray      ${RESET}${xray_str}" 16 "${MUTED}隧道服务  ${RESET}${cf_str}"
     pair "${MUTED}自愈守护  ${RESET}${guard_str}" "$guard_width" "${MUTED}域名变更  ${RESET}${dom_rel}"
@@ -2077,10 +2078,318 @@ page_uninstall(){
     esac
 }
 
+# Signed panel releases. Local preferences and manifests are data, never shell code.
+PANEL_VERSION=1.5.0
+PANEL_REV=0
+PANEL_KEY=''
+PU_PROJECT=EasyNode
+PU_URL="https://raw.githubusercontent.com/se-tang/$PU_PROJECT/panel-stable"
+PU_STATUS=未检查 PU_AUTO=off PU_PID='' PU_WHEN=尚未检查 PU_NEW='' PU_NOTE='' PU_NEXT=0
+PU_DIR='' PU_AVAILABLE=0 PU_ACTIVE=0 PU_COLOR='' PU_ID=''
+
+# A private, installation-specific directory keeps cache and preferences out of backups.
+pu_init() {
+    pu_identify || return 1
+    PU_DIR="$PU_ROOT/.panel-$PU_ID"
+    if [[ ! -e $PU_DIR && ! -L $PU_DIR ]]; then mkdir -m 700 "$PU_DIR" || return 1; fi
+    [[ -d $PU_DIR && -O $PU_DIR && ! -L $PU_DIR && $(stat -c %a "$PU_DIR") == 700 &&
+       $(readlink -f "$PU_DIR") == "$PU_DIR" ]] || return 1
+    local f
+    for f in "$PU_DIR"/{mode,stable}; do
+        [[ ! -L $f && ( ! -e $f || ( -f $f && -O $f ) ) ]] || return 1
+    done
+    PU_ACTIVE=1
+    PU_AUTO=off
+    if [[ -f $PU_DIR/mode && $(<"$PU_DIR/mode") == on ]]; then PU_AUTO=on; fi
+}
+
+pu_mode() {
+    local tmp
+    [[ $PU_ACTIVE == 1 && ( $1 == on || $1 == off ) ]] || return 1
+    tmp=$(mktemp "$PU_DIR/pref.XXXXXX") || return 1
+    if printf '%s\n' "$1" > "$tmp" && mv -f "$tmp" "$PU_DIR/mode"; then PU_AUTO=$1
+    else rm -f "$tmp"; return 1; fi
+}
+
+pu_ask() {
+    local answer
+    pu_title
+    printf '  首次使用 · 面板更新偏好\n\n  打开时检查稳定版，结果缓存 6 小时。\n  仅更新管理脚本，不重启节点。\n\n  开启自动更新？[y/N]  '
+    read -r answer || exit 0
+    case $answer in y|Y|yes|YES) pu_mode on ;; *) pu_mode off ;; esac
+}
+
+# The signature covers the exact header and one UTF-8 changelog line, including LF.
+pu_verify() {
+    local file=$1 header project channel extra signature
+    local -a lines
+    [[ -f $file && ! -L $file && $(stat -c %s "$file") -le 8192 ]] || return 1
+    mapfile -t lines < "$file" || return 1
+    [[ ${#lines[@]} == 3 ]] || return 1
+    header=${lines[0]} signature=${lines[2]}
+    # An unkeyed bootstrap can only report the numeric version. Never install
+    # or display remote prose unless the embedded key verified the manifest.
+    if [[ -n $PANEL_KEY ]]; then
+        [[ $signature =~ ^[A-Za-z0-9+/]+=*$ && ! ${lines[1]} =~ [[:cntrl:]] ]] || return 1
+        openssl dgst -sha256 -verify <(printf '%s' "$PANEL_KEY" | openssl base64 -d -A) \
+            -signature <(printf '%s' "$signature" | openssl base64 -d -A) \
+            < <(printf '%s\n' "$header" "${lines[1]}") >/dev/null 2>&1 || return 1
+    fi
+    read -r project channel PU_NEW PU_NEXT PU_COMMIT PU_HASH PU_SOURCE extra <<< "$header"
+    [[ $project == "$PU_PROJECT" && $channel == stable && -z $extra &&
+       $PU_NEW =~ ^[0-9]{1,4}(\.[0-9]{1,4}){1,2}$ && $PU_NEXT =~ ^[1-9][0-9]{0,11}$ &&
+       $PU_COMMIT =~ ^[0-9a-f]{40}$ && $PU_HASH =~ ^[0-9a-f]{64}$ && $PU_SOURCE =~ ^[0-9a-f]{64}$ ]] || return 1
+    PU_NOTE=''
+    if [[ -n $PANEL_KEY ]]; then PU_NOTE=${lines[1]}; fi
+}
+
+pu_fetch() (
+    local tmp floor=0
+    tmp=$(mktemp "$PU_DIR/check.XXXXXX") || exit 1
+    trap 'rm -f "$tmp"' EXIT
+    curl -qfsSL --proto '=https' --connect-timeout 3 --max-time 3 --max-filesize 8192 \
+        -o "$tmp" "$PU_URL/version" || exit 1
+    # Reject a replay of an older signed revision, even after the cache expires.
+    if [[ -n $PANEL_KEY ]] && pu_verify "$PU_DIR/stable"; then floor=$PU_NEXT; fi
+    pu_verify "$tmp" || exit 2
+    (( PU_NEXT >= floor )) || exit 3
+    touch "$tmp" && mv -f "$tmp" "$PU_DIR/stable"
+)
+
+pu_cached() {
+    local ts age
+    [[ -f $PU_DIR/stable && ! -L $PU_DIR/stable ]] || return 1
+    ts=$(stat -c %Y "$PU_DIR/stable") || return 1
+    age=$(( $(date +%s) - ts ))
+    PU_WHEN=$(date -r "$PU_DIR/stable" '+%m-%d %H:%M' 2>/dev/null || printf '%s 分钟前' "$((age/60))")
+    (( age >= 0 && age < 21600 ))
+}
+
+pu_result() {
+    PU_AVAILABLE=0 PU_COLOR=$PU_WARN PU_STATUS=检查失败 PU_NEW='' PU_NOTE='' PU_NEXT=0
+    case $1 in
+        1) return 0 ;;
+        2) PU_STATUS=校验失败; return 0 ;;
+        3) PU_STATUS=发布版本过旧; return 0 ;;
+    esac
+    if ! pu_cached || ! pu_verify "$PU_DIR/stable"; then
+        PU_STATUS=校验失败 PU_NEW='' PU_NEXT=0; return 0
+    fi
+    if ! pu_owned; then PU_STATUS=本地已修改; return 0; fi
+    if (( PU_NEXT < PANEL_REV )) || [[ $(printf '%s\n' "$PANEL_VERSION" "$PU_NEW" | sort -V | head -1) != "$PANEL_VERSION" ]]; then
+        PU_STATUS=本机版本较新
+    elif (( PU_NEXT == PANEL_REV )) || { (( PANEL_REV == 0 )) && [[ $(pu_digest) == "$PU_SOURCE" ]]; }; then
+        PU_STATUS=已是最新 PU_COLOR=$PU_OK
+    else
+        if [[ -z $PANEL_KEY ]]; then PU_STATUS=发现新版; return 0; fi
+        PU_AVAILABLE=1 PU_STATUS="可更新至 v$PU_NEW"
+        [[ $PU_NEW != "$PANEL_VERSION" ]] || PU_STATUS="有新修订 r$PU_NEXT"
+    fi
+}
+
+pu_check() {
+    PU_AVAILABLE=0 PU_COLOR=$PU_WARN PU_NEW='' PU_NOTE='' PU_NEXT=0
+    if (( ! PU_ACTIVE )); then PU_STATUS=非托管面板; return; fi
+    if ! pu_owned; then PU_STATUS=本地已修改; return; fi
+    if ! command -v curl >/dev/null || { [[ -n $PANEL_KEY ]] && ! command -v openssl >/dev/null; }; then PU_STATUS=缺少依赖; return; fi
+    if pu_cached && [[ $1 != force ]] && pu_verify "$PU_DIR/stable"; then pu_result 0; return; fi
+    PU_STATUS=检查中… PU_COLOR=$PU_DIM
+    pu_fetch </dev/null >/dev/null 2>&1 &
+    PU_PID=$!
+}
+
+pu_finish() {
+    local rc=0
+    [[ -n $PU_PID ]] || return 0
+    wait "$PU_PID" || rc=$?
+    PU_PID=''
+    pu_result "$rc"
+}
+
+# Never replace scripts from a background process or while a submenu is in use.
+pu_apply() (
+    set -o pipefail
+    [[ -n $PANEL_KEY && $PU_AVAILABLE == 1 ]] || exit 1
+    local expected=$PU_HASH stage rel digest
+    exec 9< "$PU_DIR" || exit 1
+    flock -n 9 || exit 3
+    pu_cached && pu_verify "$PU_DIR/stable" && [[ $expected == "$PU_HASH" ]] &&
+        (( PU_NEXT > PANEL_REV )) && pu_owned || exit 1
+    if [[ $1 == auto ]]; then [[ -f $PU_DIR/mode && $(<"$PU_DIR/mode") == on ]] || exit 1; fi
+    stage=$(mktemp -d "$PU_DIR/stage.XXXXXX") || exit 1
+    trap 'pu_clear_stage "$stage"' EXIT
+    curl -qfsSL --proto '=https' --connect-timeout 3 --max-time 30 --max-filesize 2097152 \
+        -o "$stage/bundle" "$PU_URL/$PU_COMMIT.tar.gz" || exit 1
+    digest=$(sha256sum < "$stage/bundle") || exit 1
+    [[ ${digest%% *} == "$PU_HASH" ]] || exit 1
+    tar -xzf "$stage/bundle" -C "$stage" "${PU_FILES[@]}" || exit 1
+    for rel in "${PU_FILES[@]}"; do
+        [[ -f $stage/$rel && ! -L $stage/$rel ]] && bash -n "$stage/$rel" || exit 1
+    done
+    pu_probe "$stage/$PU_ENTRY" && pu_owned || exit 1
+    if [[ $1 == auto ]]; then [[ -f $PU_DIR/mode && $(<"$PU_DIR/mode") == on ]] || exit 1; fi
+    pu_verify "$PU_DIR/stable" && [[ $expected == "$PU_HASH" ]] || exit 1
+    pu_replace "$stage"
+)
+
+pu_install() {
+    local rc=0
+    (( PU_AVAILABLE )) || return 0
+    if ! command -v flock >/dev/null || ! command -v tar >/dev/null; then PU_STATUS='缺少 flock 或 tar'; return; fi
+    printf '\n  %s正在验证并更新面板…%s\n' "$PU_ACCENT" "$PU_END"
+    pu_apply "$1" 2>/dev/null || rc=$?
+    case $rc in
+        0) export PANEL_REOPEN="$PU_PROJECT:$PU_NEXT"; exec bash "$PU_EXE" ;;
+        2) PU_STATUS=已回退至原版 ;;
+        3) PU_STATUS=正在更新中 ;;
+        4) PU_STATUS=回退异常请检查 ;;
+        *) PU_STATUS=更新失败 ;;
+    esac
+    PU_COLOR=$PU_WARN
+    if (( rc == 4 )); then PU_AVAILABLE=0
+    elif ! pu_owned; then PU_STATUS=本地已修改 PU_AVAILABLE=0; fi
+}
+
+pu_start() {
+    [[ -t 0 && -t 1 ]] || return 0
+    pu_init || { PU_STATUS=非托管面板; return 0; }
+    if [[ ${PANEL_REOPEN:-} == "$PU_PROJECT:$PANEL_REV" ]]; then
+        unset PANEL_REOPEN
+        pu_result 0
+        PU_STATUS=更新完成 PU_COLOR=$PU_OK
+        return 0
+    fi
+    pu_check normal
+    if [[ -n $PANEL_KEY && ! -f $PU_DIR/mode ]]; then pu_ask || PU_AUTO=off; fi
+    if [[ -z $PU_PID && $PU_AUTO == on ]]; then pu_install auto; fi
+}
+
+pu_line() {
+    local label=版本管理
+    (( ! PU_AVAILABLE )) || label=查看更新
+    printf '  %s面板 v%s%s  %s%s%s' "$PU_DIM" "$PANEL_VERSION" "$PU_END" "$PU_COLOR" "$PU_STATUS" "$PU_END"
+    if (( $1 >= 52 )); then
+        local LC_ALL=C text=$PU_STATUS ascii width
+        ascii=${text//[! -~]/}
+        width=$((8 + ${#PANEL_VERSION} + ${#ascii} + (${#text} - ${#ascii}) * 2 / 3))
+        printf '%*s%s[U]%s %s\n' "$(( $1 - width - 12 ))" '' "$PU_ACCENT" "$PU_END" "$label"
+    else printf '  %s[U]%s\n' "$PU_ACCENT" "$PU_END"; fi
+}
+
+pu_details() {
+    local mode=仅提醒 action=开启 remote=待确认 localver="v$PANEL_VERSION"
+    [[ $PU_AUTO != on ]] || { mode=已开启; action=关闭; }
+    [[ -z $PU_NEW ]] || remote="v$PU_NEW  r$PU_NEXT"
+    (( PANEL_REV == 0 )) || localver+="  r$PANEL_REV"
+    pu_title
+    printf '  %s本机版本%s    %s\n  %s稳定版本%s    %s\n' "$PU_DIM" "$PU_END" "$localver" "$PU_DIM" "$PU_END" "$remote"
+    printf '  %s检查结果%s    %s%s%s\n' "$PU_DIM" "$PU_END" "$PU_COLOR" "$PU_STATUS" "$PU_END"
+    printf '  %s自动更新%s    %s\n  %s上次检查%s    %s\n' "$PU_DIM" "$PU_END" "$mode" "$PU_DIM" "$PU_END" "$PU_WHEN"
+    pu_rule
+    if [[ -z $PANEL_KEY && $PU_ACTIVE == 1 ]]; then printf '  未内置公钥，当前仅提供版本提示。\n'; fi
+    case $PU_STATUS in
+        本地已修改) printf '  已保留本地修改，暂停更新。\n' ;;
+        检查失败) printf '  无法连接发布源，继续使用本机版。\n' ;;
+        已回退至原版) printf '  新版未通过启动检查，已恢复旧版。\n' ;;
+        更新失败) printf '  下载或校验失败，保留原版。\n' ;;
+        校验失败) printf '  发布信息或签名异常，暂停更新。\n' ;;
+        发现新版) printf '  请重跑带发布公钥的安装脚本。\n' ;;
+        缺少依赖) printf '  检查需要 curl 和 openssl。\n' ;;
+        非托管面板) printf '  请通过安装脚本打开受管面板。\n' ;;
+        *) [[ -z $PU_NOTE ]] || printf '  %s\n' "$PU_NOTE" ;;
+    esac
+    printf '  %s只更新管理脚本，不重启节点。%s\n\n' "$PU_DIM" "$PU_END"
+    pu_option 1 重新检查
+    if (( PU_AVAILABLE )); then pu_option 2 立即更新; fi
+    if [[ -n $PANEL_KEY && $PU_ACTIVE == 1 ]]; then pu_option 3 "${action}自动更新"; fi
+    pu_option 0 返回主面板
+}
+
+pu_menu() {
+    local reply answer mode
+    pu_finish
+    while true; do
+        pu_details
+        pu_prompt
+        read -r reply || exit 0
+        case $reply in
+            0|'') return 0 ;;
+            1) printf '  正在检查稳定版…\n'; pu_check force; pu_finish ;;
+            2) (( PU_AVAILABLE )) || continue
+               printf '  更新并重新打开面板？[y/N]  '
+               read -r answer || exit 0
+               case $answer in y|Y|yes|YES) pu_install manual ;; esac ;;
+            3) [[ -n $PANEL_KEY && $PU_ACTIVE == 1 ]] || continue
+               mode=on; [[ $PU_AUTO != on ]] || mode=off
+               pu_mode "$mode" || PU_STATUS=设置保存失败 ;;
+        esac
+    done
+}
+
+# Wait only while the prompt is idle. Never consume a partial command on timeout.
+pu_refresh() {
+    [[ -n $PU_PID ]] || return 1
+    while kill -0 "$PU_PID" 2>/dev/null; do
+        if read -r -t 0; then return 1; fi
+        sleep 0.1
+    done
+    pu_finish
+    if [[ $PU_AUTO == on ]]; then pu_install auto; fi
+    return 0
+}
+
+pu_probe() {
+    local result
+    result=$(bash "$1" --panel-probe) && [[ $result == "$PU_PROJECT $PU_NEW $PU_NEXT $PANEL_KEY" ]]
+}
+
+PU_ROOT=$BASE_DIR PU_EXE=/usr/local/bin/ea PU_ENTRY=ea PU_FILES=(ea)
+PU_ACCENT=$CYAN PU_DIM=$MUTED PU_WARN=$YELLOW PU_OK=$GREEN PU_END=$RESET
+pu_title() { page_title 面板更新; }
+pu_rule() { rule; }
+pu_option() { printf '  %s[%s]%s  %s\n' "$CYAN" "$1" "$RESET" "$2"; }
+pu_prompt() { printf '\n  %s❯%s 输入编号  %s回车返回%s  ' "$CYAN" "$RESET" "$MUTED" "$RESET"; }
+pu_identify() {
+    [[ -O $BASE_DIR && ! -L $BASE_DIR && -f $BASE_DIR/.install-id && ! -L $BASE_DIR/.install-id &&
+        $(readlink -f "${BASH_SOURCE[0]}") == "$PU_EXE" ]] &&
+        read -r PU_ID < "$BASE_DIR/.install-id" && [[ $PU_ID =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]]
+}
+pu_digest() { sha256sum < "$PU_EXE" | cut -d' ' -f1; }
+pu_owned() {
+    local receipt=$BASE_DIR/.sha-ea digest
+    [[ -f $PU_EXE && -O $PU_EXE && ! -L $PU_EXE && -f $receipt && -O $receipt && ! -L $receipt &&
+       $(<"$BASE_DIR/.install-id") == "$PU_ID" && $(readlink /usr/local/bin/easynode) == "$PU_EXE" ]] &&
+        digest=$(sha256sum "$PU_EXE") && [[ $(<"$receipt") == "$PU_ID $digest" ]] &&
+        grep -Fxq "PANEL_REV=$PANEL_REV" "$PU_EXE"
+}
+pu_clear_stage() { rm -f "$1"/{ea,bundle,receipt}; rmdir "$1"; }
+pu_replace() (
+    local stage=$1 work digest receipt=$BASE_DIR/.sha-ea
+    work=$(mktemp -d "${PU_EXE}.XXXXXX") || exit 1
+    trap 'rm -f "$work"/{old,new}; rmdir "$work"' EXIT
+    install -m 755 "$stage/ea" "$work/new" && ln "$PU_EXE" "$work/old" &&
+        ln "$receipt" "$stage/receipt" && pu_owned || exit 1
+    trap '' INT TERM HUP
+    mv -f "$work/new" "$PU_EXE" || exit 1
+    if digest=$(sha256sum "$PU_EXE") && printf '%s %s\n' "$PU_ID" "$digest" > "$stage/new" &&
+        mv -f "$stage/new" "$receipt" && pu_probe "$PU_EXE"; then exit 0; fi
+    rm -f "$stage/new"
+    if mv -f "$work/old" "$PU_EXE" && { [[ $stage/receipt -ef $receipt ]] || mv -f "$stage/receipt" "$receipt"; }; then exit 2; fi
+    trap - EXIT
+    exit 4
+)
+
 DEF_CHOICE=1
+if [[ ${1:-} == --panel-probe ]]; then
+    declare -F pu_start pu_menu pu_line >/dev/null || exit 1
+    printf '%s %s %s %s\n' "$PU_PROJECT" "$PANEL_VERSION" "$PANEL_REV" "$PANEL_KEY"
+    exit 0
+fi
+pu_start
 while true; do
     render_main_panel
     menu_prompt "$DEF_CHOICE" 退出
+    if pu_refresh; then continue; fi
     read -r choice || exit 0
     choice=${choice:-$DEF_CHOICE}
     case "$choice" in
@@ -2090,9 +2399,10 @@ while true; do
         3) page_switch_opt ;;
         4) page_restart_services ;;
         5) page_logs ;;
-        6) page_uninstall ;;
+        6) pu_finish; page_uninstall ;;
+        u|U) pu_menu ;;
         *)
-            echo -e "  ${YELLOW}无效编号，请输入 0-6${RESET}"
+            echo -e "  ${YELLOW}请输入 0-6 或 U${RESET}"
             sleep 1
             ;;
     esac
@@ -2172,7 +2482,7 @@ step_prog "安装守护与面板..."
 install_watchdog
 install_health_guard
 install_opt_node
-install_panel
+if [[ $NO_PANEL != 1 || ! -x /usr/local/bin/ea ]]; then install_panel; fi
 
 step_prog "校验链路..."
 verify_tunnel
@@ -2331,6 +2641,11 @@ if [[ -d $BASE_DIR/cloudflared-home ]]; then
     rmdir "$BASE_DIR/cloudflared-home" 2>/dev/null || leftovers=1
 fi
 check_entrypoints
+local update_dir="$BASE_DIR/.panel-$INSTALL_ID"
+if [[ -d $update_dir && ! -L $update_dir && -O $update_dir && $(stat -c %a "$update_dir") == 700 ]]; then
+    rm -f "$update_dir"/{mode,stable}
+    rmdir "$update_dir" 2>/dev/null || leftovers=1
+fi
 rm -f /usr/local/bin/easynode /usr/local/bin/ea "$BASE_DIR/.sha-ea"
 for name in "${programs[@]}"; do
     check_managed "$BIN_DIR/$name"
@@ -2393,7 +2708,9 @@ echo "  cat $BASE_DIR/health.json"
 open_panel_only(){
 check_root
 prepare_owner
-install_panel >/dev/null
+if [[ ! -f /usr/local/bin/ea ]] || ! grep -q "^PANEL_KEY='[A-Za-z0-9]" /usr/local/bin/ea; then
+    install_panel >/dev/null
+fi
 if [ -r /dev/tty ] && [ -w /dev/tty ]; then
     exec /usr/local/bin/ea </dev/tty
 else

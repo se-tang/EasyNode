@@ -93,6 +93,8 @@ for MODE in systemd openrc; do
     prepare_owner
     check_units
     install_panel
+    mkdir -m 700 "$BASE_DIR/.panel-$INSTALL_ID"
+    touch "$BASE_DIR/.panel-$INSTALL_ID"/{mode,stable}
     original=$INSTALL_ID
     prepare_owner
     install_panel

@@ -47,7 +47,7 @@ curl -fsSL https://raw.githubusercontent.com/se-tang/EasyNode/main/easynode.sh |
 - <kbd>2</kbd> **导入客户端**　复制直连 / 优选链接，或用手机扫描二维码。
 
 > [!TIP]
-> 下次登录只需输入 `ea` 就能直接唤出面板，无需重新安装。
+> 以后输入 `ea` 或 `easynode` 即可打开面板。已使用安装标识的旧版用户，重新执行上方命令一次即可接入更新检查。
 
 <a id="panel"></a>
 
@@ -63,6 +63,11 @@ curl -fsSL https://raw.githubusercontent.com/se-tang/EasyNode/main/easynode.sh |
 | <kbd>4</kbd> | 重启 Xray / 隧道 | 重启双服务，获取新隧道域名后同步更新两种链接。 |
 | <kbd>5</kbd> | 自愈记录与日志 | 查看最近一次体检结果、守护任务状态和最近 5 条服务日志。 |
 | <kbd>6</kbd> | 卸载清理 | 先校验安装标识，再清理 EasyNode 专属资源。 |
+| <kbd>U</kbd> | [面板更新](docs/images/ea-update.png) | 重新检查版本、查看更新说明，或切换自动更新。 |
+
+**面板更新** · 打开面板时后台检查稳定版，结果缓存 6 小时。按 `U` 或 `u` → `1` 可立即复查。签名版首次打开时可选择自动更新，回车默认仅提醒。更新只替换管理脚本，保留节点配置和运行中的服务。
+
+截图中的版本号仅作演示。未内置公钥的版本只提供更新提示，详见[发布配置](docs/panel-release.md)。
 
 > [!WARNING]
 > **旧版用户请勿直接使用旧面板卸载。** 旧版可能停止其他实例、删除共享的 Xray、cloudflared 和系统 Swap。新版不自动接管没有安装标识的旧目录。请先备份并核对各服务的程序路径和配置，不要手工补写安装标识。

@@ -1,0 +1,46 @@
+name: Stable panel
+on:
+  push:
+    branches: [main]
+    paths: ['easynode.sh']
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency: panel-stable
+jobs:
+  release:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Offline tests
+        run: bash tests/update.sh
+      - name: Sign and publish changed management scripts
+        env:
+          PANEL_SIGNING_KEY: ${{ secrets.PANEL_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/stable"
+          if git show-ref --verify --quiet refs/remotes/origin/panel-stable; then
+            git worktree add --detach "$out" origin/panel-stable
+          else
+            git worktree add --detach --no-checkout "$out" HEAD
+            git -C "$out" switch --orphan panel-stable
+          fi
+          revision=$(git rev-list --first-parent --count HEAD)
+          prev=0 last=''
+          if [[ -f $out/version ]]; then
+            read -r _ _ _ prev _ _ last < "$out/version"
+            [[ $prev =~ ^[1-9][0-9]{0,11}$ ]] && (( revision > prev )) || exit 0
+          fi
+          note=$(git log -1 --format=%s | tr -d '[:cntrl:]')
+          printf '%s\n' "$PANEL_SIGNING_KEY" | bash scripts/release.sh "$out" "$revision" "$GITHUB_SHA" "$note"
+          read -r _ _ _ _ _ _ digest < "$out/version"
+          [[ $digest != "$last" ]] || exit 0
+          cd "$out"
+          git add -- version
+          if [[ -f $GITHUB_SHA.tar.gz ]]; then git add -- "$GITHUB_SHA.tar.gz"; fi
+          git -c user.name=panel-release -c user.email=panel-release@users.noreply.github.com commit -m "Stable panel r$revision"
+          git push origin HEAD:refs/heads/panel-stable
