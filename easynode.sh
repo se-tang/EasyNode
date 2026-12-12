@@ -2211,20 +2211,20 @@ fi
 #############################################
 
 stop_owned_units(){
-    local file unit
+    local file unit out
     for file in "${UNITS[@]}"; do
         unit=${file##*/}
         check_managed "$file"
         if [[ $INIT == systemd ]]; then
-            systemctl stop "$unit"
+            out=$(systemctl stop "$unit" 2>&1) || { [ -n "$out" ] && printf '%s\n' "$out" >&2; return 1; }
             case $unit in
                 *.timer|easynode-xray.service|easynode-cloudflared.service)
-                    systemctl disable "$unit" ;;
+                    out=$(systemctl disable "$unit" 2>&1) || { [ -n "$out" ] && printf '%s\n' "$out" >&2; return 1; } ;;
             esac
         else
-            rc-service "$unit" stop
+            out=$(rc-service "$unit" stop 2>&1) || { [ -n "$out" ] && printf '%s\n' "$out" >&2; return 1; }
             if [[ -L /etc/runlevels/default/$unit ]]; then
-                rc-update del "$unit" default
+                out=$(rc-update del "$unit" default 2>&1) || { [ -n "$out" ] && printf '%s\n' "$out" >&2; return 1; }
             fi
         fi
     done
