@@ -4,7 +4,7 @@
 # EasyNode
 # VPS 一键节点部署工具
 #
-# Version: 1.4.0 (终端交互面板 ea + 64MB 小内存优化 + 自愈与优选同步正式版)
+# Version: 1.5.0 (私有程序目录与安装归属校验)
 #################################################
 
 set -e
@@ -15,7 +15,8 @@ if [ -z "${BASH_VERSION:-}" ]; then
     exit 1
 fi
 
-VERSION="1.4.0"
+VERSION="1.5.0"
+# EasyNode ownership schema: 1
 VERBOSE=0
 NO_PANEL=0
 ACTION_ARG=""
@@ -50,7 +51,9 @@ fi
 #############################################
 
 BASE_DIR="/etc/easynode"
-INSTALL_LOG="/var/log/easynode-install.log"
+INSTALL_LOG="$BASE_DIR/install.log"
+BIN_DIR=/usr/local/lib/easynode
+OWNER="$BASE_DIR/.install-id"
 VERIFY_OK=0
 DID_HEAVY_IO=0
 
@@ -243,6 +246,127 @@ detect_init(){
     fi
 }
 
+# 只认本次安装的私有目录；无标识的旧版不能靠文件名推断归属。
+ownership_error(){
+    printf 'EasyNode: 无法确认归属，已停止操作：%s\n' "$1" >&2
+    exit 1
+}
+
+load_owner(){
+    [[ -d $BASE_DIR && ! -L $BASE_DIR && -f $OWNER && ! -L $OWNER ]] || ownership_error "$OWNER"
+    IFS= read -r INSTALL_ID < "$OWNER" || ownership_error "$OWNER"
+    [[ $INSTALL_ID =~ ^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$ ]] || ownership_error "$OWNER"
+    if [[ -e $BIN_DIR || -L $BIN_DIR ]]; then
+        [[ -d $BIN_DIR && ! -L $BIN_DIR && -f $BIN_DIR/.install-id && ! -L $BIN_DIR/.install-id ]] &&
+            cmp -s "$OWNER" "$BIN_DIR/.install-id" || ownership_error "$BIN_DIR"
+    fi
+    SWAP_FILE="$BASE_DIR/swap-$INSTALL_ID"
+    SWAP_ENTRY="$SWAP_FILE none swap sw 0 0 # EasyNode:$INSTALL_ID"
+    local f
+    for f in "$BASE_DIR"/* "$BASE_DIR"/.sha-* "$BASE_DIR"/.swap-inode "$BIN_DIR"/*; do
+        [[ ! -L $f ]] || ownership_error "$f"
+    done
+    check_managed "$BASE_DIR/info"
+    check_managed "$BASE_DIR/config.json"
+}
+
+prepare_owner(){
+    if [[ ! -e $OWNER ]]; then
+        local entry
+        for entry in /usr/local/bin/{ea,easynode}; do
+            [[ ! -e $entry && ! -L $entry ]] || ownership_error "$entry"
+        done
+    fi
+    if [[ ! -e $BASE_DIR && ! -L $BASE_DIR ]]; then
+        [[ ! -e $BIN_DIR && ! -L $BIN_DIR ]] || ownership_error "$BIN_DIR"
+        mkdir -m 700 "$BASE_DIR"
+        (umask 077; cat /proc/sys/kernel/random/uuid > "$OWNER")
+    fi
+    load_owner
+    if [[ ! -d $BIN_DIR ]]; then
+        mkdir -p /usr/local/lib
+        mkdir -m 700 "$BIN_DIR"
+        cp "$OWNER" "$BIN_DIR/.install-id"
+    fi
+    check_entrypoints
+}
+
+check_entrypoints(){
+    local alias=/usr/local/bin/easynode
+    check_managed /usr/local/bin/ea
+    if [[ -L $alias || -e $alias ]]; then
+        [[ -L $alias && $(readlink "$alias") == /usr/local/bin/ea && -f $BASE_DIR/.sha-ea ]] || ownership_error "$alias"
+    fi
+}
+
+# 摘要仅作归属比对，不从记录加载命令或待删除路径。记录键使用固定文件名。
+check_managed(){
+    local file=$1 record="$BASE_DIR/.sha-${1##*/}" digest
+    [[ -e $file || -L $file ]] || return 0
+    [[ -f $file && ! -L $file && -f $record && ! -L $record ]] || ownership_error "$file"
+    digest=$(sha256sum "$file") || ownership_error "$file"
+    [[ $(<"$record") == "$INSTALL_ID $digest" ]] || ownership_error "$file"
+}
+
+record_managed(){
+    local digest
+    digest=$(sha256sum "$1")
+    printf '%s %s\n' "$INSTALL_ID" "$digest" > "$BASE_DIR/.sha-${1##*/}"
+}
+
+write_managed(){
+    local file=$1 mode=$2 tmp
+    check_managed "$file"
+    tmp=$(mktemp "${file}.XXXXXX")
+    if ! cat > "$tmp" || ! chmod "$mode" "$tmp" || ! mv -f "$tmp" "$file"; then
+        rm -f "$tmp"
+        exit 1
+    fi
+    record_managed "$file"
+}
+
+# 先检查所有服务，再变更其中任何一个。目录中已有同名外部服务时拒绝接管。
+check_units(){
+    local unit file name fragment overrides
+    UNITS=()
+    if [[ $INIT == systemd ]]; then
+        [[ ! -e $BASE_DIR/.sha-easynode-xray ]] || ownership_error '安装时使用 OpenRC'
+        for unit in easynode-{health,watchdog,opt-node}.timer easynode-{health,watchdog,opt-node,xray,cloudflared}.service; do
+            file=/etc/systemd/system/$unit
+            check_managed "$file"
+            if [[ ! -f $file && ! -e $BASE_DIR/.sha-$unit ]]; then
+                local state
+                state=$(systemctl show -p LoadState --value "$unit") || [[ $state == not-found ]] || ownership_error "$unit"
+                [[ $state == not-found ]] || ownership_error "$unit"
+                continue
+            fi
+            fragment=$(systemctl show -p FragmentPath --value "$unit") || ownership_error "$unit"
+            overrides=$(systemctl show -p DropInPaths --value "$unit") || ownership_error "$unit"
+            [[ -z $overrides ]] || ownership_error "$overrides"
+            if [[ -f $file ]]; then
+                [[ $fragment == "$file" ]] || ownership_error "$unit"
+                UNITS+=("$file")
+            elif [[ -n $fragment || -e $BASE_DIR/.sha-$unit ]]; then
+                ownership_error "$unit"
+            fi
+        done
+    elif [[ $INIT == openrc ]]; then
+        [[ ! -e $BASE_DIR/.sha-easynode-xray.service ]] || ownership_error '安装时使用 systemd'
+        for name in easynode-{health,watchdog,opt-node,xray,cloudflared}; do
+            file=/etc/init.d/$name
+            check_managed "$file"
+            [[ ! -e /etc/conf.d/$name ]] || ownership_error "/etc/conf.d/$name"
+            if [[ -f $file ]]; then
+                UNITS+=("$file")
+            elif [[ -e $BASE_DIR/.sha-$name ]]; then
+                ownership_error "$name"
+            fi
+        done
+    else
+        ownership_error '没有找到服务管理器'
+    fi
+}
+
 
 #############################################
 # 内存检查 + swap（新增：防 OOM）
@@ -265,18 +389,7 @@ select_mem_tier
 
 # 小内存（<=512MB）且 swap 不足（<256MB）→ 尝试创建 swap 防 OOM
 if [ "$MEM_TOTAL" -le 512 ] && [ "$SWAP_TOTAL" -lt 256 ]; then
-    # 先探测 swapon 是否可用（容器常禁 swapon：Operation not permitted）
-    dd if=/dev/zero of=/tmp/.swaptest bs=1M count=1 oflag=direct 2>/dev/null
-    chmod 600 /tmp/.swaptest 2>/dev/null
-    mkswap /tmp/.swaptest >/dev/null 2>&1
-    if swapon /tmp/.swaptest >/dev/null 2>&1; then
-        swapoff /tmp/.swaptest >/dev/null 2>&1
-        rm -f /tmp/.swaptest
-    else
-        rm -f /tmp/.swaptest
-        echo -e "  ${YELLOW}⚠️ 容器禁止 swapon，跳过 swap${RESET}"
-        return
-    fi
+    [[ ! -e $SWAP_FILE && ! -L $SWAP_FILE ]] || return 0
 
     FREE_DISK=$(df -m / 2>/dev/null | awk 'NR==2 {print $4}')
     [ -z "$FREE_DISK" ] && FREE_DISK=1024
@@ -298,17 +411,15 @@ if [ "$MEM_TOTAL" -le 512 ] && [ "$SWAP_TOTAL" -lt 256 ]; then
         fi
     fi
 
-    dd if=/dev/zero of=/swapfile bs=1M count=$SWAP_SIZE oflag=direct 2>/dev/null || \
-        dd if=/dev/zero of=/swapfile bs=1M count=$SWAP_SIZE conv=fdatasync 2>/dev/null
-
-    chmod 600 /swapfile
-    mkswap /swapfile >/dev/null 2>&1
-
-    if swapon /swapfile >/dev/null 2>&1; then
-        grep -q "swapfile" /etc/fstab 2>/dev/null || echo "/swapfile none swap sw 0 0" >> /etc/fstab
+    (umask 077; set -C; : > "$SWAP_FILE")
+    stat -c '%d:%i' "$SWAP_FILE" > "$BASE_DIR/.swap-inode"
+    dd if=/dev/zero of="$SWAP_FILE" bs=1M count=$SWAP_SIZE oflag=direct 2>/dev/null || \
+        dd if=/dev/zero of="$SWAP_FILE" bs=1M count=$SWAP_SIZE conv=fdatasync 2>/dev/null
+    if mkswap "$SWAP_FILE" >/dev/null 2>&1 && swapon "$SWAP_FILE" >/dev/null 2>&1; then
+        grep -Fxq "$SWAP_ENTRY" /etc/fstab || printf '%s\n' "$SWAP_ENTRY" >> /etc/fstab
         echo -e "  ${GREEN}✓ 已创建并启用 ${SWAP_SIZE}MB swap${RESET}"
     else
-        rm -f /swapfile
+        rm -f "$SWAP_FILE" "$BASE_DIR/.swap-inode"
         echo -e "  ${YELLOW}⚠️ swap 启用失败，跳过${RESET}"
     fi
 fi
@@ -407,18 +518,18 @@ chmod 700 "$BASE_DIR"
 install_xray(){
 echo "[2/6] 安装 Xray"
 
-if command -v xray >/dev/null 2>&1; then
-    chmod +x "$(command -v xray)" 2>/dev/null || true
-    if xray version >/dev/null 2>&1; then
-        XRAY_VER=$(xray version | awk 'NR==1 {print $2}')
+check_managed "$BIN_DIR/xray"
+if [ -f "$BIN_DIR/xray" ]; then
+    if "$BIN_DIR/xray" version >/dev/null 2>&1; then
+        XRAY_VER=$("$BIN_DIR/xray" version | awk 'NR==1 {print $2}')
         echo -e "  ${GREEN}✓ Xray ${XRAY_VER} 已安装${RESET}"
         return
     fi
     echo -e "  ${YELLOW}⚠️ 残留 Xray 二进制损坏，重新安装...${RESET}"
-    rm -f "$(command -v xray)"
+    rm -f "$BIN_DIR/xray"
 fi
 
-TMP=/tmp/xray.zip
+local TMP="$BIN_DIR/xray.zip" part="$BIN_DIR/xray.part"
 
 case $ARCH_NAME in
 amd64)
@@ -434,47 +545,49 @@ DID_HEAVY_IO=1
 curl -fsSL --retry 5 --connect-timeout 15 "$URL" -o "$TMP"
 
 if command -v unzip >/dev/null 2>&1; then
-    if ! unzip -p "$TMP" xray 2>/dev/null | dd of=/usr/local/bin/xray bs=1M oflag=direct 2>/dev/null; then
-        if ! unzip -p "$TMP" xray 2>/dev/null | dd of=/usr/local/bin/xray bs=1M conv=fdatasync 2>/dev/null; then
+    if ! unzip -p "$TMP" xray 2>/dev/null | dd of="$part" bs=1M oflag=direct 2>/dev/null; then
+        if ! unzip -p "$TMP" xray 2>/dev/null | dd of="$part" bs=1M conv=fdatasync 2>/dev/null; then
             echo -e "${RED}Xray 解压失败${RESET}"
-            rm -f "$TMP" /usr/local/bin/xray
+            rm -f "$TMP" "$part"
             exit 1
         fi
     fi
 elif command -v busybox >/dev/null 2>&1 && busybox --list 2>/dev/null | grep -qx unzip; then
-    if ! busybox unzip -p "$TMP" xray 2>/dev/null | dd of=/usr/local/bin/xray bs=1M conv=fdatasync 2>/dev/null; then
+    if ! busybox unzip -p "$TMP" xray 2>/dev/null | dd of="$part" bs=1M conv=fdatasync 2>/dev/null; then
         echo -e "${RED}Xray 解压失败${RESET}"
-        rm -f "$TMP" /usr/local/bin/xray
+        rm -f "$TMP" "$part"
         exit 1
     fi
 elif command -v python3 >/dev/null 2>&1; then
-    if ! python3 -c 'import zipfile,shutil,sys; z=zipfile.ZipFile(sys.argv[1]); s=z.open("xray"); d=open(sys.argv[2],"wb"); shutil.copyfileobj(s,d,65536); s.close(); d.close(); z.close()' "$TMP" /usr/local/bin/xray 2>/dev/null; then
+    if ! python3 -c 'import zipfile,shutil,sys; z=zipfile.ZipFile(sys.argv[1]); s=z.open("xray"); d=open(sys.argv[2],"wb"); shutil.copyfileobj(s,d,65536); s.close(); d.close(); z.close()' "$TMP" "$part" 2>/dev/null; then
         echo -e "${RED}Xray 解压失败${RESET}"
-        rm -f "$TMP" /usr/local/bin/xray
+        rm -f "$TMP" "$part"
         exit 1
     fi
 elif command -v bsdtar >/dev/null 2>&1; then
-    if ! bsdtar -xOf "$TMP" xray 2>/dev/null | dd of=/usr/local/bin/xray bs=1M conv=fdatasync 2>/dev/null; then
+    if ! bsdtar -xOf "$TMP" xray 2>/dev/null | dd of="$part" bs=1M conv=fdatasync 2>/dev/null; then
         echo -e "${RED}Xray 解压失败${RESET}"
-        rm -f "$TMP" /usr/local/bin/xray
+        rm -f "$TMP" "$part"
         exit 1
     fi
 else
     echo -e "${RED}缺少解压工具 (unzip/python3/bsdtar)，无法解压 Xray${RESET}"
-    rm -f "$TMP" /usr/local/bin/xray
+    rm -f "$TMP" "$part"
     exit 1
 fi
 
-chmod +x /usr/local/bin/xray
+chmod 700 "$part"
 rm -f "$TMP"
 
-if [ ! -s /usr/local/bin/xray ] || ! xray version >/dev/null 2>&1; then
+if [ ! -s "$part" ] || ! "$part" version >/dev/null 2>&1; then
     echo -e "${RED}Xray 二进制损坏或为空${RESET}"
-    rm -f /usr/local/bin/xray
+    rm -f "$part"
     exit 1
 fi
 
-XRAY_VER=$(xray version | awk 'NR==1 {print $2}')
+mv -f "$part" "$BIN_DIR/xray"
+record_managed "$BIN_DIR/xray"
+XRAY_VER=$("$BIN_DIR/xray" version | awk 'NR==1 {print $2}')
 echo -e "  ${GREEN}✓ Xray ${XRAY_VER} 安装完成${RESET}"
 }
 
@@ -523,7 +636,7 @@ if [ -f "$BASE_DIR/info" ]; then
     fi
     CFG_STATUS="复用已有配置"
 else
-    UUID=$(xray uuid)
+    UUID=$("$BIN_DIR/xray" uuid)
     PORT=$(pick_port)
     WS_PATH=$(cat /proc/sys/kernel/random/uuid | cut -d "-" -f1)
 
@@ -532,17 +645,16 @@ else
         exit 1
     fi
 
-cat > "$BASE_DIR/info" <<EOF
+write_managed "$BASE_DIR/info" 600 <<EOF
 UUID=$UUID
 PORT=$PORT
 WS_PATH=$WS_PATH
 EOF
 
-chmod 600 "$BASE_DIR/info"
 CFG_STATUS="已生成新配置"
 fi
 
-cat > "$BASE_DIR/config.json" <<EOF
+write_managed "$BASE_DIR/config.json" 600 <<EOF
 {
  "log":{
    "loglevel":"warning"
@@ -576,11 +688,9 @@ cat > "$BASE_DIR/config.json" <<EOF
 }
 EOF
 
-chmod 600 "$BASE_DIR/config.json"
-
-if ! xray run -test -config "$BASE_DIR/config.json" >/dev/null 2>&1; then
+if ! "$BIN_DIR/xray" run -test -config "$BASE_DIR/config.json" >/dev/null 2>&1; then
     echo -e "${RED}Xray 配置校验失败：${RESET}"
-    xray run -test -config "$BASE_DIR/config.json" || true
+    "$BIN_DIR/xray" run -test -config "$BASE_DIR/config.json" || true
     exit 1
 fi
 
@@ -595,24 +705,23 @@ echo -e "  ${GREEN}✓ ${CFG_STATUS}${RESET} (端口 ${PORT} | 路径 /${WS_PATH
 create_service(){
 if [ "$INIT" = "openrc" ]; then
     # supervise-daemon 提供进程守护（等价 systemd 的 Restart=always），需 OpenRC >= 0.42
-cat >/etc/init.d/easynode-xray <<EOF
+write_managed /etc/init.d/easynode-xray 755 <<EOF
 #!/sbin/openrc-run
 name="easynode-xray"
 description="EasyNode Xray Service"
 supervisor="supervise-daemon"
-command="/usr/local/bin/xray"
+command="/usr/local/lib/easynode/xray"
 command_args="run -config /etc/easynode/config.json"
 pidfile="/run/easynode-xray.pid"
 depend() {
     need net
 }
 EOF
-    chmod +x /etc/init.d/easynode-xray
     rc-update add easynode-xray default >/dev/null 2>&1
     rc-service easynode-xray restart >/dev/null 2>&1
 else
     # systemd（Debian/Ubuntu）——总是重写，确保新版本内存限制等配置生效
-cat >/etc/systemd/system/easynode-xray.service <<EOF
+write_managed /etc/systemd/system/easynode-xray.service 644 <<EOF
 [Unit]
 Description=EasyNode Xray Service
 After=network.target
@@ -621,7 +730,7 @@ After=network.target
 Type=simple
 WorkingDirectory=/etc/easynode
 Environment=GOMEMLIMIT=${XRAY_GOMEMLIMIT:-256MiB}
-ExecStart=/usr/local/bin/xray run -config /etc/easynode/config.json
+ExecStart=/usr/local/lib/easynode/xray run -config /etc/easynode/config.json
 Restart=always
 RestartSec=5
 MemoryHigh=${XRAY_MEM_HIGH:-256M}
@@ -656,15 +765,15 @@ echo -e "  ${GREEN}✓ easynode-xray 服务已启动${RESET}"
 install_cloudflared(){
 echo "[4/6] 安装并启动 Cloudflare Tunnel"
 
-if command -v cloudflared >/dev/null 2>&1; then
-    chmod +x "$(command -v cloudflared)" 2>/dev/null || true
-    if cloudflared --version >/dev/null 2>&1; then
-        CF_VER=$(cloudflared --version 2>&1 | awk '{print $3}')
+check_managed "$BIN_DIR/cloudflared"
+if [ -f "$BIN_DIR/cloudflared" ]; then
+    if "$BIN_DIR/cloudflared" --version >/dev/null 2>&1; then
+        CF_VER=$("$BIN_DIR/cloudflared" --version 2>&1 | awk '{print $3}')
         echo -e "  ${GREEN}✓ cloudflared ${CF_VER} 已安装${RESET}"
         return
     fi
     echo -e "  ${YELLOW}⚠️ 残留 cloudflared 二进制损坏，重新安装...${RESET}"
-    rm -f "$(command -v cloudflared)"
+    rm -f "$BIN_DIR/cloudflared"
 fi
 
 case $ARCH_NAME in
@@ -678,16 +787,18 @@ esac
 
 echo "  下载 cloudflared..."
 DID_HEAVY_IO=1
-curl -fsSL --retry 5 --connect-timeout 15 "$URL" -o "/usr/local/bin/cloudflared"
-chmod +x /usr/local/bin/cloudflared
+curl -fsSL --retry 5 --connect-timeout 15 "$URL" -o "$BIN_DIR/cloudflared.part"
+chmod 700 "$BIN_DIR/cloudflared.part"
 
-if ! cloudflared --version >/dev/null 2>&1; then
+if ! "$BIN_DIR/cloudflared.part" --version >/dev/null 2>&1; then
     echo -e "${RED}cloudflared 二进制损坏（下载不完整或架构不对）${RESET}"
-    rm -f /usr/local/bin/cloudflared
+    rm -f "$BIN_DIR/cloudflared.part"
     exit 1
 fi
 
-CF_VER=$(cloudflared --version 2>&1 | awk '{print $3}')
+mv -f "$BIN_DIR/cloudflared.part" "$BIN_DIR/cloudflared"
+record_managed "$BIN_DIR/cloudflared"
+CF_VER=$("$BIN_DIR/cloudflared" --version 2>&1 | awk '{print $3}')
 echo -e "  ${GREEN}✓ cloudflared ${CF_VER} 安装完成${RESET}"
 }
 
@@ -702,41 +813,40 @@ source "$BASE_DIR/info"
 if [ "$INIT" = "openrc" ]; then
     # supervise-daemon 守护进程（挂了自动拉起），output_log 供提取 tunnel 地址
     # （sh/supervise-daemon.sh 会把 output_log/error_log 转成 --stdout/--stderr），需 OpenRC >= 0.42
-cat >/etc/init.d/easynode-cloudflared <<EOF
+write_managed /etc/init.d/easynode-cloudflared 755 <<EOF
 #!/sbin/openrc-run
 name="easynode-cloudflared"
 description="EasyNode Cloudflare Tunnel"
 supervisor="supervise-daemon"
-command="/usr/local/bin/cloudflared"
+command="/usr/local/lib/easynode/cloudflared"
 command_args="tunnel --url http://127.0.0.1:$PORT --no-autoupdate"
 pidfile="/run/easynode-cloudflared.pid"
-output_log="/var/log/easynode-cloudflared.log"
-error_log="/var/log/easynode-cloudflared.log"
+output_log="/etc/easynode/cloudflared.log"
+error_log="/etc/easynode/cloudflared.log"
 depend() {
     need net
 }
 EOF
-    chmod +x /etc/init.d/easynode-cloudflared
     rc-update add easynode-cloudflared default >/dev/null 2>&1
     # 清空旧日志，避免 get_tunnel_domain 抓到上一次部署的旧隧道域名
-    > /var/log/easynode-cloudflared.log 2>/dev/null || true
+    > /etc/easynode/cloudflared.log 2>/dev/null || true
     rc-service easynode-cloudflared restart >/dev/null 2>&1
 else
     # systemd（Debian/Ubuntu）——总是重写
     # HOME 指到独立目录 + ReadWritePaths：让 ProtectSystem=strict 可用（strict 会把 /root 挂只读）
-    mkdir -p /var/lib/easynode-cloudflared
-    chmod 700 /var/lib/easynode-cloudflared
+    mkdir -p /etc/easynode/cloudflared-home
+    chmod 700 /etc/easynode/cloudflared-home
 
-cat >/etc/systemd/system/easynode-cloudflared.service <<EOF
+write_managed /etc/systemd/system/easynode-cloudflared.service 644 <<EOF
 [Unit]
 Description=EasyNode Cloudflare Tunnel
 After=network.target
 
 [Service]
 Type=simple
-Environment=HOME=/var/lib/easynode-cloudflared
+Environment=HOME=/etc/easynode/cloudflared-home
 Environment=GOMEMLIMIT=${CF_GOMEMLIMIT:-96MiB}
-ExecStart=/usr/local/bin/cloudflared tunnel --url http://127.0.0.1:$PORT --no-autoupdate
+ExecStart=/usr/local/lib/easynode/cloudflared tunnel --url http://127.0.0.1:$PORT --no-autoupdate
 Restart=always
 RestartSec=5
 MemoryHigh=${CF_MEM_HIGH:-128M}
@@ -749,7 +859,7 @@ CapabilityBoundingSet=
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true
-ReadWritePaths=/var/lib/easynode-cloudflared
+ReadWritePaths=/etc/easynode/cloudflared-home
 
 [Install]
 WantedBy=multi-user.target
@@ -775,7 +885,7 @@ unset DOMAIN
 for i in $(seq 1 30)
 do
 if [ "$INIT" = "openrc" ]; then
-    DOMAIN=$(grep -oE "https://[-a-zA-Z0-9]+\.trycloudflare\.com" /var/log/easynode-cloudflared.log 2>/dev/null | tail -n1)
+    DOMAIN=$(grep -oE "https://[-a-zA-Z0-9]+\.trycloudflare\.com" /etc/easynode/cloudflared.log 2>/dev/null | tail -n1)
 else
     DOMAIN=$(journalctl -u easynode-cloudflared --since "${CF_RESTART_AT:-5 minutes ago}" -n 200 --no-pager -l 2>/dev/null | grep -oE "https://[-a-zA-Z0-9]+\.trycloudflare\.com" | tail -n1)
 fi
@@ -889,7 +999,7 @@ install_watchdog(){
 echo "[5/6] 配置守护与自愈"
 
 # 1. 守护脚本本体（每次部署都重写，幂等）
-cat > /usr/local/bin/easynode-watchdog <<'WEOF'
+write_managed /usr/local/lib/easynode/watchdog 700 <<'WEOF'
 #!/bin/bash
 # EasyNode watchdog：检测 Quick Tunnel 域名变化并重写 node.txt
 # 设计为完全静默：域名没变/未部署/信息不全时零输出零写盘
@@ -898,7 +1008,7 @@ BASE_DIR="/etc/easynode"
 NODE_FILE="$BASE_DIR/node.txt"
 META_FILE="$BASE_DIR/tunnel.meta"
 DOMAIN_FILE="$BASE_DIR/tunnel.domain"
-CF_LOG="/var/log/easynode-cloudflared.log"
+CF_LOG="/etc/easynode/cloudflared.log"
 
 # 未部署或已卸载 → 静默退出
 [ -f "$NODE_FILE" ] || exit 0
@@ -952,41 +1062,35 @@ NODE="vless://$UUID@$DOMAIN:443?encryption=none&security=tls&type=ws&host=$DOMAI
 umask 077
 printf '%s\n' "$NODE" > "$NODE_FILE.tmp" 2>/dev/null && mv -f "$NODE_FILE.tmp" "$NODE_FILE" || exit 0
 printf 'domain=%s\nupdated=%s\n' "$DOMAIN" "$(date '+%Y-%m-%d %H:%M:%S')" > "$META_FILE.tmp" 2>/dev/null && mv -f "$META_FILE.tmp" "$META_FILE"
-[ -x /usr/local/bin/easynode-opt-node ] && /usr/local/bin/easynode-opt-node >/dev/null 2>&1 || true
+[ -x /usr/local/lib/easynode/opt-node ] && /usr/local/lib/easynode/opt-node >/dev/null 2>&1 || true
 
 exit 0
 WEOF
-chmod 700 /usr/local/bin/easynode-watchdog
 
 # 2. 定时执行
 if [ "$INIT" = "openrc" ]; then
     # 不依赖 crond：实测部分精简 Alpine 没有 crond 的 init 脚本（/etc/init.d/crond 缺失），
     # rc-update 静默失败后 watchdog 永远不会被执行。改用 supervise-daemon 守护一个
     # 常驻循环（与其余服务同一守护风格），每 3 分钟跑一次 watchdog
-    # 顺带清理早期版本用 crond 调度时写入的 crontab 行
-    sed -i '/easynode-watchdog/d' /etc/crontabs/root 2>/dev/null || true
 
-cat > /usr/local/bin/easynode-watchdog-loop <<'LEOF'
+write_managed /usr/local/lib/easynode/watchdog-loop 700 <<'LEOF'
 #!/bin/sh
 # EasyNode watchdog 常驻循环：每 3 分钟检测一次隧道域名
 while true; do
-    /usr/local/bin/easynode-watchdog >/dev/null 2>&1 || true
+    /usr/local/lib/easynode/watchdog >/dev/null 2>&1 || true
     sleep 180
 done
 LEOF
-    chmod 700 /usr/local/bin/easynode-watchdog-loop
 
-cat >/etc/init.d/easynode-watchdog <<'EOF'
+write_managed /etc/init.d/easynode-watchdog 755 <<'EOF'
 #!/sbin/openrc-run
 name="easynode-watchdog"
 description="EasyNode Watchdog (tunnel domain sync)"
 supervisor="supervise-daemon"
-command="/usr/local/bin/easynode-watchdog-loop"
+command="/usr/local/lib/easynode/watchdog-loop"
 pidfile="/run/easynode-watchdog.pid"
 EOF
-    # 缺了这行 rc-service 会 Permission denied、rc-update 注册不进 runlevel
     # （与 xray/cloudflared 两个 init 脚本保持一致）
-    chmod +x /etc/init.d/easynode-watchdog
 
     if rc-update add easynode-watchdog default >/dev/null 2>&1 && rc-service easynode-watchdog restart >/dev/null 2>&1; then
         echo -e "  ${GREEN}✓ 域名守护 (watchdog): OpenRC 每 3 分钟${RESET}"
@@ -994,17 +1098,17 @@ EOF
         echo -e "  ${YELLOW}⚠️ watchdog 服务启动失败${RESET}"
     fi
 else
-cat >/etc/systemd/system/easynode-watchdog.service <<'EOF'
+write_managed /etc/systemd/system/easynode-watchdog.service 644 <<'EOF'
 [Unit]
 Description=EasyNode Watchdog (tunnel domain sync)
 After=easynode-cloudflared.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/easynode-watchdog
+ExecStart=/usr/local/lib/easynode/watchdog
 EOF
 
-cat >/etc/systemd/system/easynode-watchdog.timer <<'EOF'
+write_managed /etc/systemd/system/easynode-watchdog.timer 644 <<'EOF'
 [Unit]
 Description=Run EasyNode Watchdog periodically
 
@@ -1046,7 +1150,7 @@ fi
 #############################################
 
 install_health_guard(){
-cat > /usr/local/bin/easynode-health <<'HEOF'
+write_managed /usr/local/lib/easynode/health 700 <<'HEOF'
 #!/bin/bash
 # EasyNode 健康守护：检测"服务在跑但节点不可用"并自动恢复。
 # 只做恢复，不重建：UUID/PORT/WS_PATH 永不改动。
@@ -1144,8 +1248,8 @@ get_dom_from_log(){
                 | grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' | tail -n1 || true)
         fi
     fi
-    if [ -z "$d" ] && [ -f /var/log/easynode-cloudflared.log ]; then
-        d=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' /var/log/easynode-cloudflared.log 2>/dev/null | tail -n1 || true)
+    if [ -z "$d" ] && [ -f /etc/easynode/cloudflared.log ]; then
+        d=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' /etc/easynode/cloudflared.log 2>/dev/null | tail -n1 || true)
     fi
     echo "${d#https://}"
 }
@@ -1190,7 +1294,7 @@ else
     fi
     RESTART_AT=$(date +"%Y-%m-%d %H:%M:%S")
     # OpenRC 重启前清空旧日志，避免轮询时误抓到重启前的旧域名
-    [ "$H_INIT" = "openrc" ] && [ -f /var/log/easynode-cloudflared.log ] && : > /var/log/easynode-cloudflared.log 2>/dev/null || true
+    [ "$H_INIT" = "openrc" ] && [ -f /etc/easynode/cloudflared.log ] && : > /etc/easynode/cloudflared.log 2>/dev/null || true
     restart_unit easynode-cloudflared
     ACTION="restart-cloudflared"
     DOM=""
@@ -1221,7 +1325,7 @@ if [ "$OLD" != "$DOM" ]; then
     umask 077
     printf '%s\n' "$NODE" > "$NODE_FILE.tmp" 2>/dev/null && mv -f "$NODE_FILE.tmp" "$NODE_FILE"
     printf 'domain=%s\nupdated=%s\n' "$DOM" "$(date '+%Y-%m-%d %H:%M:%S')" > "$BASE/tunnel.meta.tmp" 2>/dev/null && mv -f "$BASE/tunnel.meta.tmp" "$BASE/tunnel.meta"
-    [ -x /usr/local/bin/easynode-opt-node ] && /usr/local/bin/easynode-opt-node >/dev/null 2>&1 || true
+    [ -x /usr/local/lib/easynode/opt-node ] && /usr/local/lib/easynode/opt-node >/dev/null 2>&1 || true
     log "隧道域名变化: $OLD -> $DOM，已更新 node.txt（客户端重新导入一次即可）"
     [ "$ACTION" = "none" ] && ACTION="sync-domain"
 fi
@@ -1238,31 +1342,27 @@ log "复检未通过：https://$DOM/ -> code=${FINAL:-无}"
 write_status fail "$DOM" "$xray_ok" "$ACTION"
 exit 1
 HEOF
-chmod 700 /usr/local/bin/easynode-health
 
 if [ "$INIT" = "openrc" ]; then
     # OpenRC：复用 watchdog 那套常驻循环的做法（部分精简 Alpine 没有 crond init 脚本）
-    sed -i '/easynode-health/d' /etc/crontabs/root 2>/dev/null || true
-cat > /usr/local/bin/easynode-health-loop <<'LEOF'
+write_managed /usr/local/lib/easynode/health-loop 700 <<'LEOF'
 #!/bin/sh
 # EasyNode 健康守护常驻循环：启动先等 60 秒避开刚部署/重启预热期，再每 60 秒端到端自检
 sleep 60
 while true; do
-    /usr/local/bin/easynode-health >/dev/null 2>&1 || true
+    /usr/local/lib/easynode/health >/dev/null 2>&1 || true
     sleep 60
 done
 LEOF
-    chmod 700 /usr/local/bin/easynode-health-loop
 
-cat >/etc/init.d/easynode-health <<'EOF'
+write_managed /etc/init.d/easynode-health 755 <<'EOF'
 #!/sbin/openrc-run
 name="easynode-health"
 description="EasyNode Health Guard (end-to-end self-healing)"
 supervisor="supervise-daemon"
-command="/usr/local/bin/easynode-health-loop"
+command="/usr/local/lib/easynode/health-loop"
 pidfile="/run/easynode-health.pid"
 EOF
-    chmod +x /etc/init.d/easynode-health
 
     if rc-update add easynode-health default >/dev/null 2>&1 && rc-service easynode-health restart >/dev/null 2>&1; then
         echo -e "  ${GREEN}✓ 健康守护 (health): OpenRC 每 60 秒${RESET}"
@@ -1270,17 +1370,17 @@ EOF
         echo -e "  ${YELLOW}⚠️ 健康守护启动失败${RESET}"
     fi
 else
-cat >/etc/systemd/system/easynode-health.service <<'EOF'
+write_managed /etc/systemd/system/easynode-health.service 644 <<'EOF'
 [Unit]
 Description=EasyNode Health Guard (end-to-end self-healing)
 After=easynode-xray.service easynode-cloudflared.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/easynode-health
+ExecStart=/usr/local/lib/easynode/health
 EOF
 
-cat >/etc/systemd/system/easynode-health.timer <<'EOF'
+write_managed /etc/systemd/system/easynode-health.timer 644 <<'EOF'
 [Unit]
 Description=Run EasyNode Health Guard every minute
 
@@ -1309,7 +1409,7 @@ fi
 #############################################
 
 install_opt_node(){
-cat > /usr/local/bin/easynode-opt-node <<'OEOF'
+write_managed /usr/local/lib/easynode/opt-node 700 <<'OEOF'
 #!/bin/bash
 set -u
 BASE=/etc/easynode
@@ -1359,29 +1459,26 @@ printf 'tunnel=%s\nopt=%s\nupdated=%s\n' "$TUNNEL" "$OPT" "$(date '+%Y-%m-%d %H:
 
 echo "$LINE"
 OEOF
-chmod 700 /usr/local/bin/easynode-opt-node
 
-/usr/local/bin/easynode-opt-node >/dev/null 2>&1 || true
+/usr/local/lib/easynode/opt-node >/dev/null 2>&1 || true
 
 if [ "$INIT" = "openrc" ]; then
-cat > /usr/local/bin/easynode-opt-node-loop <<'LEOF'
+write_managed /usr/local/lib/easynode/opt-node-loop 700 <<'LEOF'
 #!/bin/sh
 while true; do
-    /usr/local/bin/easynode-opt-node >/dev/null 2>&1 || true
+    /usr/local/lib/easynode/opt-node >/dev/null 2>&1 || true
     sleep 300
 done
 LEOF
-    chmod 700 /usr/local/bin/easynode-opt-node-loop
 
-cat >/etc/init.d/easynode-opt-node <<'EOF'
+write_managed /etc/init.d/easynode-opt-node 755 <<'EOF'
 #!/sbin/openrc-run
 name="easynode-opt-node"
 description="EasyNode Optimized Node Sync"
 supervisor="supervise-daemon"
-command="/usr/local/bin/easynode-opt-node-loop"
+command="/usr/local/lib/easynode/opt-node-loop"
 pidfile="/run/easynode-opt-node.pid"
 EOF
-    chmod +x /etc/init.d/easynode-opt-node
 
     if rc-update add easynode-opt-node default >/dev/null 2>&1 && rc-service easynode-opt-node restart >/dev/null 2>&1; then
         echo -e "  ${GREEN}✓ 优选同步 (opt-node): OpenRC 每 5 分钟${RESET}"
@@ -1389,17 +1486,17 @@ EOF
         echo -e "  ${YELLOW}⚠️ 优选节点同步服务启动失败${RESET}"
     fi
 else
-cat >/etc/systemd/system/easynode-opt-node.service <<'EOF'
+write_managed /etc/systemd/system/easynode-opt-node.service 644 <<'EOF'
 [Unit]
 Description=EasyNode Optimized Node Sync
 After=easynode-cloudflared.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/bin/easynode-opt-node
+ExecStart=/usr/local/lib/easynode/opt-node
 EOF
 
-cat >/etc/systemd/system/easynode-opt-node.timer <<'EOF'
+write_managed /etc/systemd/system/easynode-opt-node.timer 644 <<'EOF'
 [Unit]
 Description=Refresh EasyNode Optimized Node every 5 minutes
 
@@ -1427,7 +1524,7 @@ fi
 #############################################
 
 install_panel(){
-cat > /usr/local/bin/ea <<'PEOF'
+write_managed /usr/local/bin/ea 755 <<'PEOF'
 #!/bin/bash
 # EasyNode 终端管理面板（纯 bash，只读现有文件与服务状态，用完即退出）
 
@@ -1813,13 +1910,13 @@ page_switch_opt(){
     new_opt=$(printf '%s' "$new_opt" | tr -d ' \t\r\n')
     [ -n "$new_opt" ] || return 0
 
-    if [ ! -x /usr/local/bin/easynode-opt-node ]; then
-        echo -e "  ${RED}未找到 /usr/local/bin/easynode-opt-node${RESET}"
+    if [ ! -x /usr/local/lib/easynode/opt-node ]; then
+        echo -e "  ${RED}未找到 /usr/local/lib/easynode/opt-node${RESET}"
         pause_back
         return 1
     fi
 
-    if /usr/local/bin/easynode-opt-node "$new_opt" >/dev/null 2>&1; then
+    if /usr/local/lib/easynode/opt-node "$new_opt" >/dev/null 2>&1; then
         echo -e "  ${GREEN}✓ 已切换优选地址为 ${new_opt}，node-opt.txt 已更新${RESET}"
     else
         echo -e "  ${RED}✗ 切换失败，请检查 /etc/easynode/info 与 node.txt${RESET}"
@@ -1840,7 +1937,7 @@ page_restart_services(){
         systemctl restart easynode-xray >/dev/null 2>&1 || true
         systemctl restart easynode-cloudflared >/dev/null 2>&1 || true
     elif [ "$init_mode" = "openrc" ]; then
-        [ -f /var/log/easynode-cloudflared.log ] && : > /var/log/easynode-cloudflared.log 2>/dev/null || true
+        [ -f /etc/easynode/cloudflared.log ] && : > /etc/easynode/cloudflared.log 2>/dev/null || true
         rc-service easynode-xray restart >/dev/null 2>&1 || true
         rc-service easynode-cloudflared restart >/dev/null 2>&1 || true
     else
@@ -1854,8 +1951,8 @@ page_restart_services(){
         if [ "$init_mode" = "systemd" ] && command -v journalctl >/dev/null 2>&1; then
             new_dom=$(journalctl -u easynode-cloudflared --since "$restart_at" -n 200 --no-pager 2>/dev/null \
                 | grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' | tail -n1 || true)
-        elif [ -f /var/log/easynode-cloudflared.log ]; then
-            new_dom=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' /var/log/easynode-cloudflared.log 2>/dev/null | tail -n1 || true)
+        elif [ -f /etc/easynode/cloudflared.log ]; then
+            new_dom=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' /etc/easynode/cloudflared.log 2>/dev/null | tail -n1 || true)
         fi
         new_dom=${new_dom#https://}
         if [ -n "$new_dom" ] && [ "$new_dom" != "$old_dom" ]; then
@@ -1875,7 +1972,7 @@ page_restart_services(){
             node_line="vless://${uuid}@${new_dom}:443?encryption=none&security=tls&type=ws&host=${new_dom}&path=%2F${ws_path}#easynode"
             printf '%s\n' "$node_line" > "$BASE_DIR/node.txt.tmp" && mv -f "$BASE_DIR/node.txt.tmp" "$BASE_DIR/node.txt"
             rm -f "$BASE_DIR/health.json"
-            [ -x /usr/local/bin/easynode-opt-node ] && /usr/local/bin/easynode-opt-node >/dev/null 2>&1 || true
+            [ -x /usr/local/lib/easynode/opt-node ] && /usr/local/lib/easynode/opt-node >/dev/null 2>&1 || true
         fi
         echo -e "  ${GREEN}✓ 服务已重启，节点链接已同步新域名: ${new_dom}${RESET}"
     else
@@ -1918,8 +2015,8 @@ page_logs(){
     rule
     if [ "$init_mode" = "systemd" ] && command -v journalctl >/dev/null 2>&1; then
         journalctl -u easynode-xray -u easynode-cloudflared -n 5 --no-pager 2>/dev/null | sed 's/^/  /'
-    elif [ -f /var/log/easynode-cloudflared.log ]; then
-        tail -n 5 /var/log/easynode-cloudflared.log 2>/dev/null | sed 's/^/  /'
+    elif [ -f /etc/easynode/cloudflared.log ]; then
+        tail -n 5 /etc/easynode/cloudflared.log 2>/dev/null | sed 's/^/  /'
     else
         echo "  暂无可用日志"
     fi
@@ -1929,7 +2026,14 @@ page_logs(){
 page_deploy(){
     local direct_link opt_link
     page_title '部署 / 更新节点'
-    if curl -fsSL "https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh" | bash -s -- deploy --no-panel; then
+    local installer
+    if ! installer=$(curl -fsSL "https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh") ||
+        ! grep -Fxq '# EasyNode ownership schema: 1' <<< "$installer"; then
+        printf '  %s下载失败或版本不支持资源隔离，已取消部署。%s\n' "$RED" "$RESET"
+        pause_back
+        return 1
+    fi
+    if bash -s -- deploy --no-panel <<< "$installer"; then
         direct_link=$(cat "$BASE_DIR/node.txt" 2>/dev/null || true)
         opt_link=$(cat "$BASE_DIR/node-opt.txt" 2>/dev/null || true)
         if [ -n "$direct_link" ]; then
@@ -1941,7 +2045,7 @@ page_deploy(){
             printf '%b%s%b\n' "$HL_OPT" "$opt_link" "$HL_RESET"
         fi
     else
-        echo -e "  ${RED}✗ 部署失败，请查看 /var/log/easynode-install.log${RESET}"
+        echo -e "  ${RED}✗ 部署失败，请查看 /etc/easynode/install.log${RESET}"
     fi
     pause_back
     if [ -x /usr/local/bin/ea ] && [ -r /dev/tty ]; then
@@ -1952,12 +2056,19 @@ page_deploy(){
 page_uninstall(){
     local ans
     page_title '卸载清理' "$RED"
-    printf '  %s将移除所有节点服务和配置。%s\n\n' "$RED" "$RESET"
-    printf '  %s❯%s 确认卸载？[y/N]  ' "$RED" "$RESET"
+    printf '  仅清理本次 EasyNode 安装的资源。\n'
+    if [ -f "$BASE_DIR/.swap-inode" ]; then
+        printf '  %s将停用 EasyNode 专用交换文件。%s\n' "$YELLOW" "$RESET"
+    fi
+    printf '\n  %s❯%s 确认卸载？%s[y/N]%s  ' "$RED" "$RESET" "$MUTED" "$RESET"
     read -r ans || exit 0
     case "$ans" in
         y|Y|yes|YES)
-            curl -fsSL "https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh" | bash -s -- uninstall
+            printf '\n'
+            if ! EASY_FROM_PANEL=1 COLUMNS=$((PANEL_W + 4)) /usr/local/lib/easynode/uninstall; then
+                printf '\n  %s✗ 卸载中断，请检查上方错误。%s\n\n' "$RED" "$RESET" >&2
+                exit 1
+            fi
             exit 0
             ;;
         *)
@@ -1987,8 +2098,17 @@ while true; do
     esac
 done
 PEOF
-chmod 755 /usr/local/bin/ea
-ln -sf /usr/local/bin/ea /usr/local/bin/easynode
+if [[ ! -L /usr/local/bin/easynode ]]; then
+    ln -s /usr/local/bin/ea /usr/local/bin/easynode
+fi
+# 卸载使用随安装保存的版本，不能临时从远端拉取其他版本的删除逻辑。
+{
+    printf '%s\n' '#!/bin/bash' 'set -e' 'RED= RESET='
+    declare -p BASE_DIR BIN_DIR OWNER
+    declare -f check_root detect_init ownership_error load_owner check_managed check_entrypoints \
+        check_units uninstall_step uninstall check_swap remove_swap stop_owned_units
+    printf '%s\n' 'uninstall'
+} | write_managed "$BIN_DIR/uninstall" 700
 echo -e "  ${GREEN}✓ 终端面板已安装 (快捷指令: ea)${RESET}"
 }
 
@@ -2006,9 +2126,12 @@ step_prog(){
 
 main(){
 check_root
+prepare_owner
+detect_init
+check_units
 exec 3>&1
 if [ "$VERBOSE" -eq 0 ]; then
-    : > "$INSTALL_LOG" 2>/dev/null || INSTALL_LOG="/tmp/easynode-install.log"
+    : > "$INSTALL_LOG"
     exec 1>>"$INSTALL_LOG"
     trap 'rc=$?; if [ "$rc" -ne 0 ]; then printf "\r\033[K" >&3; echo -e "${RED}✗ 部署中断（详情见 ${INSTALL_LOG}，或加 --verbose 重跑）${RESET}" >&3; fi' EXIT
 else
@@ -2075,7 +2198,7 @@ else
     echo -e "${YELLOW}部署完成，但链路校验未通过${RESET}"
     echo "可能原因：Cloudflare 临时隧道仍在建立中，或本机出站网络受限。"
     if [ "$INIT" = "openrc" ]; then
-        echo "排查命令：rc-service easynode-xray status && rc-service easynode-cloudflared status && tail -n 20 /var/log/easynode-cloudflared.log"
+        echo "排查命令：rc-service easynode-xray status && rc-service easynode-cloudflared status && tail -n 20 /etc/easynode/cloudflared.log"
     else
         echo "排查命令：systemctl status easynode-xray easynode-cloudflared && journalctl -u easynode-cloudflared -n 20 --no-pager"
     fi
@@ -2084,103 +2207,162 @@ fi
 
 
 #############################################
-# 一键卸载（删除所有痕迹）
+# 一键卸载
 #############################################
 
+stop_owned_units(){
+    local file unit
+    for file in "${UNITS[@]}"; do
+        unit=${file##*/}
+        check_managed "$file"
+        if [[ $INIT == systemd ]]; then
+            systemctl stop "$unit"
+            case $unit in
+                *.timer|easynode-xray.service|easynode-cloudflared.service)
+                    systemctl disable "$unit" ;;
+            esac
+        else
+            rc-service "$unit" stop
+            if [[ -L /etc/runlevels/default/$unit ]]; then
+                rc-update del "$unit" default
+            fi
+        fi
+    done
+}
+
+check_swap(){
+    local stamp="$BASE_DIR/.swap-inode"
+    if [[ -e $SWAP_FILE || -L $SWAP_FILE ]]; then
+        [[ -f $SWAP_FILE && ! -L $SWAP_FILE && -f $stamp && ! -L $stamp ]] &&
+            [[ $(stat -c '%d:%i' "$SWAP_FILE") == "$(<"$stamp")" ]] || ownership_error "$SWAP_FILE"
+        [[ -r /proc/swaps ]] || ownership_error /proc/swaps
+    fi
+    if [[ -f /etc/fstab ]] && awk -v p="$SWAP_FILE" -v line="$SWAP_ENTRY" '$1==p && $0!=line {changed=1} END {exit !changed}' /etc/fstab; then
+        ownership_error /etc/fstab
+    fi
+}
+
+remove_swap(){
+    local stamp="$BASE_DIR/.swap-inode"
+    check_swap
+    if [[ -f $SWAP_FILE ]]; then
+        if awk -v p="$SWAP_FILE" '$1==p {active=1} END {exit !active}' /proc/swaps; then
+            swapoff "$SWAP_FILE"
+        fi
+        rm -f "$SWAP_FILE"
+    fi
+    if [[ -f $stamp && -f /etc/fstab ]] && grep -Fxq "$SWAP_ENTRY" /etc/fstab; then
+        # SWAP_ENTRY 仅含固定字符及校验过的 UUID；只删整行精确匹配。
+        sed -i "\\|^${SWAP_ENTRY}\$|d" /etc/fstab
+    fi
+    rm -f "$stamp"
+}
+
+uninstall_step(){
+    printf '  %s[%s/4]%s  %s' "$accent" "$1" "$reset" "$2"
+    if (( width >= 56 )); then
+        printf '      %s%s%s' "$muted" "$3" "$reset"
+    fi
+    printf '\n'
+}
+
 uninstall(){
-show_logo
 check_root
 detect_init
 
-echo
-echo -e "${YELLOW}开始卸载 EasyNode...${RESET}"
-echo
-
-# 1. 停止并删除服务
-if [ "$INIT" = "openrc" ]; then
-    rc-service easynode-xray stop >/dev/null 2>&1 || true
-    rc-service easynode-cloudflared stop >/dev/null 2>&1 || true
-    rc-update del easynode-xray default >/dev/null 2>&1 || true
-    rc-update del easynode-cloudflared default >/dev/null 2>&1 || true
-    rm -f /etc/init.d/easynode-xray /etc/init.d/easynode-cloudflared
-    # 停掉 watchdog / health / opt-node 常驻服务并删除其 init 脚本
-    rc-service easynode-watchdog stop >/dev/null 2>&1 || true
-    rc-update del easynode-watchdog default >/dev/null 2>&1 || true
-    rm -f /etc/init.d/easynode-watchdog
-    rc-service easynode-health stop >/dev/null 2>&1 || true
-    rc-update del easynode-health default >/dev/null 2>&1 || true
-    rm -f /etc/init.d/easynode-health
-    rc-service easynode-opt-node stop >/dev/null 2>&1 || true
-    rc-update del easynode-opt-node default >/dev/null 2>&1 || true
-    rm -f /etc/init.d/easynode-opt-node
-    # 清理早期版本用 crond 调度时写入的行（只删自己的，可能有用户自己的任务）
-    sed -i '/easynode-watchdog/d' /etc/crontabs/root 2>/dev/null || true
-else
-    systemctl stop easynode-xray.service easynode-cloudflared.service >/dev/null 2>&1 || true
-    systemctl disable easynode-xray.service easynode-cloudflared.service >/dev/null 2>&1 || true
-    systemctl disable --now easynode-watchdog.timer >/dev/null 2>&1 || true
-    # 先停健康守护：否则卸载中途它可能把已停掉的 xray 又拉起来
-    systemctl disable --now easynode-health.timer >/dev/null 2>&1 || true
-    systemctl disable --now easynode-opt-node.timer >/dev/null 2>&1 || true
-    rm -f /etc/systemd/system/easynode-xray.service /etc/systemd/system/easynode-cloudflared.service
-    rm -f /etc/systemd/system/easynode-watchdog.service /etc/systemd/system/easynode-watchdog.timer
-    rm -f /etc/systemd/system/easynode-health.service /etc/systemd/system/easynode-health.timer
-    rm -f /etc/systemd/system/easynode-opt-node.service /etc/systemd/system/easynode-opt-node.timer
-    systemctl daemon-reload >/dev/null 2>&1 || true
+# 从面板启动时沿用确认页宽度，不重复打印标题。
+local cols=${COLUMNS:-80} width line rows
+local pink='' accent='' muted='' border='' done_color='' reset=''
+if [ -t 1 ] && [ "${EASY_FROM_PANEL:-}" != 1 ]; then
+    read -r rows cols < <(stty size 2>/dev/null </dev/tty) || cols=${COLUMNS:-80}
+fi
+[[ $cols =~ ^[1-9][0-9]*$ ]] || cols=80
+width=$((cols - 4))
+(( width > 68 )) && width=68
+(( width < 1 )) && width=1
+printf -v line '%*s' "$width" ''
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != dumb ]; then
+    reset=$'\033[0m'
+    case "${TERM:-}:${COLORTERM:-}" in
+        *256color*|*:truecolor|*:24bit)
+            pink=$'\033[1;38;5;211m' accent=$'\033[38;5;117m' muted=$'\033[38;5;146m'
+            border=$'\033[38;5;60m' done_color=$'\033[38;5;114m' ;;
+        *)  pink=$'\033[1;35m' accent=$'\033[36m' muted=$'\033[2m'
+            border=$muted done_color=$'\033[32m' ;;
+    esac
+fi
+if [ "${EASY_FROM_PANEL:-}" != 1 ]; then
+    printf '\n  %sEasyNode%s  %s/%s  卸载清理\n' "$pink" "$reset" "$muted" "$reset"
+    printf '  %s%s%s\n\n' "$border" "${line// /─}" "$reset"
 fi
 
-# 1.5 停掉可能正在执行的 watchdog / health / opt-node，防止卸载过程中又写一次 node.txt
-pkill -f "easynode-watchdog" >/dev/null 2>&1 || true
-pkill -f "easynode-health"   >/dev/null 2>&1 || true
-pkill -f "easynode-opt-node" >/dev/null 2>&1 || true
+local file name leftovers=0
+local -a programs=(xray cloudflared health health-loop watchdog watchdog-loop opt-node opt-node-loop uninstall)
+uninstall_step 1 '核对安装标识  ' '命令入口 · 服务 · 私有程序'
+load_owner
+check_entrypoints
+check_swap
+check_units
+for name in "${programs[@]}"; do
+    check_managed "$BIN_DIR/$name"
+done
 
-# 2. 杀掉残留进程
-pkill -f "/usr/local/bin/xray" >/dev/null 2>&1 || true
-pkill -f "/usr/local/bin/cloudflared" >/dev/null 2>&1 || true
+uninstall_step 2 '停止专属服务  ' '定时器 · 守护任务 · 节点'
+stop_owned_units
+uninstall_step 3 '检查专用交换区' '保留系统原有 Swap'
+remove_swap
 
-# 3. 删除二进制与守护
-rm -f /usr/local/bin/xray /usr/local/bin/cloudflared
-rm -f /usr/local/bin/easynode-watchdog /usr/local/bin/easynode-watchdog-loop
-rm -f /usr/local/bin/easynode-health /usr/local/bin/easynode-health-loop
-rm -f /usr/local/bin/easynode-opt-node /usr/local/bin/easynode-opt-node-loop /usr/local/bin/easynode /usr/local/bin/ea
-rm -rf /var/lib/easynode-cloudflared
-rm -f /var/log/easynode-cloudflared.log
-
-# 4. 删除配置目录
-rm -rf /etc/easynode
-
-# 5. 删除 swap（如有）
-if [ -f /swapfile ]; then
-    swapoff /swapfile >/dev/null 2>&1 || true
-    rm -f /swapfile
-    sed -i '/swapfile/d' /etc/fstab 2>/dev/null || true
+uninstall_step 4 '清理安装文件  ' '程序 · 配置 · 运行日志'
+for file in "${UNITS[@]}"; do
+    check_managed "$file"
+    rm -f "$file" "$BASE_DIR/.sha-${file##*/}"
+done
+if [[ $INIT == systemd && ${#UNITS[@]} -gt 0 ]]; then
+    systemctl daemon-reload
 fi
-
-echo
-echo -e "${GREEN}EasyNode 已卸载，所有痕迹已清理${RESET}"
-echo
-echo "已清理："
-echo "  - 系统服务（easynode-xray / easynode-cloudflared）"
-echo "  - 域名守护（watchdog 脚本与常驻循环 / systemd timer 或 OpenRC 服务 / tunnel.meta）"
-echo "  - 健康守护（easynode-health 脚本与常驻循环 / systemd timer 或 OpenRC 服务 / health.json）"
-echo "  - 二进制（/usr/local/bin/xray / cloudflared / easynode-watchdog / easynode-watchdog-loop / easynode-health / easynode-health-loop）"
-echo "  - 配置目录（/etc/easynode）"
-echo "  - cloudflared 状态目录（/var/lib/easynode-cloudflared）"
-echo "  - cloudflared 日志（/var/log/easynode-cloudflared.log，如有）"
-echo "  - swap 文件（/swapfile，如有）"
-echo
+for name in info config.json; do
+    check_managed "$BASE_DIR/$name"
+    rm -f "$BASE_DIR/$name" "$BASE_DIR/.sha-$name"
+done
+for name in node.txt node-opt.txt health.json tunnel.meta tunnel.domain opt-domain opt-meta cloudflared.log install.log; do
+    rm -f "$BASE_DIR/$name" "$BASE_DIR/$name.tmp"
+done
+if [[ -d $BASE_DIR/cloudflared-home ]]; then
+    rmdir "$BASE_DIR/cloudflared-home" 2>/dev/null || leftovers=1
+fi
+check_entrypoints
+rm -f /usr/local/bin/easynode /usr/local/bin/ea "$BASE_DIR/.sha-ea"
+for name in "${programs[@]}"; do
+    check_managed "$BIN_DIR/$name"
+    rm -f "$BIN_DIR/$name" "$BASE_DIR/.sha-$name"
+done
+rm -f "$BIN_DIR/xray.zip" "$BIN_DIR/cloudflared.part" "$BIN_DIR/xray.part"
+if [[ -d $BIN_DIR ]]; then
+    rm -f "$BIN_DIR/.install-id"
+    rmdir "$BIN_DIR" 2>/dev/null || leftovers=1
+fi
+rm -f "$OWNER"
+rmdir "$BASE_DIR" 2>/dev/null || leftovers=1
+printf '\n  %s%s%s\n' "$border" "${line// /─}" "$reset"
+if (( leftovers )); then
+    printf '  已保留非清单文件，请检查：\n  %s\n  %s\n' "$BASE_DIR" "$BIN_DIR" >&2
+    return 2
+fi
+printf '  %s✓%s %sEasyNode%s 专属资源已清理。\n\n' "$done_color" "$reset" "$pink" "$reset"
 }
 
 
 #############################################
-# 只安装/重装健康守护（给已经用 v1.2 部署好的机器补上自愈能力）
+# 只安装/重装健康守护（仅限已有安装标识的实例）
 # 用法： curl -fsSL <脚本地址> | bash -s -- health
 #############################################
 
 install_health_only(){
 show_logo
 check_root
+load_owner
 detect_init
+check_units
 [ "$INIT" = "none" ] && { echo -e "${RED}未检测到 systemd 或 OpenRC，退出${RESET}"; exit 1; }
 [ -f "$BASE_DIR/info" ] || { echo -e "${RED}未检测到 $BASE_DIR/info，请先正常部署一次${RESET}"; exit 1; }
 select_mem_tier
@@ -2210,6 +2392,7 @@ echo "  cat $BASE_DIR/health.json"
 
 open_panel_only(){
 check_root
+prepare_owner
 install_panel >/dev/null
 if [ -r /dev/tty ] && [ -w /dev/tty ]; then
     exec /usr/local/bin/ea </dev/tty

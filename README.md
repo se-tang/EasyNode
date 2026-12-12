@@ -4,7 +4,7 @@
 
 **一台 NAT VPS，输入 `ea`，节点状态一目了然。**
 
-![Version](https://img.shields.io/badge/version-v1.4.0-ff85a2?style=flat-square)
+![Version](https://img.shields.io/badge/version-v1.5.0-ff85a2?style=flat-square)
 ![OS](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20Alpine-87d7ff?style=flat-square)
 ![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64-b39ddb?style=flat-square)
 ![Core](https://img.shields.io/badge/Core-Xray%20%2B%20cloudflared-ffd166?style=flat-square)
@@ -62,10 +62,19 @@ curl -fsSL https://raw.githubusercontent.com/se-tang/EasyNode/main/easynode.sh |
 | <kbd>3</kbd> | 切换优选地址 | 输入优选域名、IPv4 或 IPv6 地址，自动更新优选链接。 |
 | <kbd>4</kbd> | 重启 Xray / 隧道 | 重启双服务，获取新隧道域名后同步更新两种链接。 |
 | <kbd>5</kbd> | 自愈记录与日志 | 查看最近一次体检结果、守护任务状态和最近 5 条服务日志。 |
-| <kbd>6</kbd> | 卸载清理 | 确认后移除服务、守护任务、二进制文件和配置。 |
+| <kbd>6</kbd> | 卸载清理 | 先校验安装标识，再清理 EasyNode 专属资源。 |
 
 > [!WARNING]
-> 卸载时脚本还会尝试停用并删除 `/swapfile`（即使它并非由 EasyNode 创建）。若系统依赖该文件，请先检查 Swap 配置。
+> **旧版用户请勿直接使用旧面板卸载。** 旧版可能停止其他实例、删除共享的 Xray、cloudflared 和系统 Swap。新版不自动接管没有安装标识的旧目录。请先备份并核对各服务的程序路径和配置，不要手工补写安装标识。
+
+<details>
+<summary><strong>安装标识与卸载范围</strong></summary>
+
+新安装在 `/etc/easynode/.install-id` 保存独立 ID，更新时沿用。Xray、cloudflared、守护程序和本地卸载器放在 `/usr/local/lib/easynode/`，不复用系统同名程序。不要让其他服务引用这个私有目录。
+
+卸载前校验安装 ID、服务定义、程序和静态配置的摘要。只停止对应的 EasyNode 服务，先停守护再停节点。文件归属不明或停止失败时，先检查提示，不要强制删除。配置目录中的自定义文件会保留；系统软件包、系统日志和旧版遗留的共享文件不自动删除。
+
+</details>
 
 <a id="care"></a>
 
@@ -94,7 +103,7 @@ curl -fsSL https://raw.githubusercontent.com/se-tang/EasyNode/main/easynode.sh |
 | 512 MB | `96M / 128M` | `80M / 112M` |
 | 1 GB 及以上 | `256M / 384M` | `128M / 256M` |
 
-总内存不超过 512 MB 且 Swap 不足 256 MB 时，脚本会尝试创建 `/swapfile`（容器禁 `swapon` 时自动跳过）；64 MB 小内存环境会自动复用系统自带解压工具并跳过可选组件安装，避免触发包管理器 OOM。
+总内存不超过 512 MB 且 Swap 不足 256 MB 时，脚本会尝试创建带安装 ID 的专用交换文件。卸载只处理本次安装记录的文件及对应的 `fstab` 条目，不改动系统的 `/swapfile`。停用失败时保留文件并中止清理。
 
 </details>
 
