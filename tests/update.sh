@@ -24,6 +24,26 @@ printf '%s %s\n' "$(<"$root/state/.install-id")" "$(sha256sum "$root/public/bin/
 source <(sed '/^DEF_CHOICE=1$/,$d' "$root/public/bin/ea")
 pu_identify() { PU_ID=$(<"$BASE_DIR/.install-id"); }
 
+# The two status labels must start in the same cell, even on narrow terminals.
+(
+    export LC_ALL=C.UTF-8
+    PU_AVAILABLE=1 PU_STATUS='可更新至 v12.34.56'
+    is_unit_active() { return 1; }
+    render=render_main_panel
+    for COLUMNS in 40 64 80; do
+        for PANEL_VERSION in 2.0 1.5.0 12.34.56; do
+            "$render" > "$root/layout"
+            sed -E 's/\x1b\[[0-9;]*m//g' "$root/layout" > "$root/plain"
+            title=$(sed -n '2p' "$root/plain")
+            version=$(sed -n '3p' "$root/plain")
+            [[ $title == *'○ 尚未部署'* ]]
+            [[ $version == *'↑ '* && $version == *'[U]'* ]]
+            [[ $(printf %s "${title%%○*}" | wc -L) == "$(printf %s "${version%%↑*}" | wc -L)" ]]
+            (( $(wc -L < "$root/plain") <= COLUMNS ))
+        done
+    done
+)
+
 # Stub curl only. Everything after the download, including signature verification, is real.
 curl() {
     local output='' url=${!#}

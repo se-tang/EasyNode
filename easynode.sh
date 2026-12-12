@@ -1711,7 +1711,7 @@ render_main_panel(){
         dom_rel=$(rel_time "$dom_updated")
     fi
 
-    local state detail xray_str cf_str guard_width=18
+    local state detail xray_str cf_str guard_width=20
     DEF_CHOICE=2
     if [ ! -f "$BASE_DIR/info" ]; then
         DEF_CHOICE=1
@@ -1720,7 +1720,7 @@ render_main_panel(){
         xray_str="${MUTED}未安装${RESET}"
         cf_str=$xray_str
         guard_str="${MUTED}未启用${RESET}"
-        guard_width=16
+        guard_width=18
     else
         xray_str="${GREEN}运行中${RESET}"
         cf_str="${GREEN}运行中${RESET}"
@@ -1748,25 +1748,38 @@ render_main_panel(){
     fi
 
     panel_start
-    pair "${BOLD}${PINK}EasyNode${RESET}    ${state}" 22 "${MUTED}${detail}${RESET}"
-    pu_line "$PANEL_W"
+    local heading="${BOLD}${PINK}EasyNode${RESET}    ${state}"
+    if (( WIDE )); then
+        pair "$heading" 22 "${MUTED}${detail}${RESET}"
+    else
+        printf '  %s\n' "$heading"
+    fi
+    pu_line "$PANEL_W" "$((WIDE * COL))"
+    if (( ! WIDE )); then printf '  %s%s%s\n' "$MUTED" "$detail" "$RESET"; fi
     rule
-    pair "${MUTED}Xray      ${RESET}${xray_str}" 16 "${MUTED}隧道服务  ${RESET}${cf_str}"
-    pair "${MUTED}自愈守护  ${RESET}${guard_str}" "$guard_width" "${MUTED}域名变更  ${RESET}${dom_rel}"
-    printf '  %s优选地址  %s%s\n' "$MUTED" "$RESET" "$opt_dom"
-    printf '  %s内存占用  %s' "$MUTED" "$RESET"
+    pair "${MUTED}Xray        ${RESET}${xray_str}" 18 "${MUTED}隧道服务    ${RESET}${cf_str}"
+    pair "${MUTED}自愈守护    ${RESET}${guard_str}" "$guard_width" "${MUTED}域名变更    ${RESET}${dom_rel}"
+    # Keep the host suffix visible when a long address would wrap on mobile.
+    if (( PANEL_W >= 24 && ${#opt_dom} > PANEL_W - 12 )); then
+        opt_dom="${opt_dom:0:$((PANEL_W - 21))}…${opt_dom: -8}"
+    fi
+    printf '  %s优选地址    %s%s\n' "$MUTED" "$RESET" "$opt_dom"
+    printf '  %s内存占用    %s' "$MUTED" "$RESET"
     if (( mem_total > 0 )); then
         if (( WIDE )); then
-            local fill rest cells=$(((mem_pct * 16 + 50) / 100))
+            local fill rest bar_width=$((COL - 20)) cells
+            cells=$(((mem_pct * bar_width + 50) / 100))
             printf -v fill '%*s' "$cells" ''
-            printf -v rest '%*s' "$((16 - cells))" ''
+            printf -v rest '%*s' "$((bar_width - cells))" ''
             printf '%s%s%s%s%s  ' "$mem_color" "${fill// /━}" "$RULE" "${rest// /─}" "$RESET"
+            printf '%s%3d%%%s  ' "$mem_color" "$mem_pct" "$RESET"
+        else
+            printf '%s%d%%%s  ' "$mem_color" "$mem_pct" "$RESET"
         fi
-        printf '%s%3d%%%s   ' "$mem_color" "$mem_pct" "$RESET"
     fi
     printf '%s\n' "$mem_str"
-    printf '\n'
     rule
+    printf '\n'
     local k1="${CYAN}[1]${RESET}" k2="${CYAN}[2]${RESET}"
     if (( DEF_CHOICE == 1 )); then
         k1="${BOLD}${PINK}[1]${RESET}"
@@ -2286,16 +2299,33 @@ pu_start() {
     if [[ -z $PU_PID && $PU_AUTO == on ]]; then pu_install auto; fi
 }
 
+# Keep the version and product on the same grid. Count terminal cells before color.
 pu_line() {
-    local label=版本管理
-    (( ! PU_AVAILABLE )) || label=查看更新
-    printf '  %s面板 v%s%s  %s%s%s' "$PU_DIM" "$PANEL_VERSION" "$PU_END" "$PU_COLOR" "$PU_STATUS" "$PU_END"
-    if (( $1 >= 52 )); then
-        local LC_ALL=C text=$PU_STATUS ascii width
-        ascii=${text//[! -~]/}
-        width=$((8 + ${#PANEL_VERSION} + ${#ascii} + (${#text} - ${#ascii}) * 2 / 3))
-        printf '%*s%s[U]%s %s\n' "$(( $1 - width - 12 ))" '' "$PU_ACCENT" "$PU_END" "$label"
-    else printf '  %s[U]%s\n' "$PU_ACCENT" "$PU_END"; fi
+    local width=$1 col=${2:-0} status=$PU_STATUS label=版本管理 mark=○
+    local version="面板 v$PANEL_VERSION" gap=$((6 - ${#PANEL_VERSION}))
+    if (( gap < 1 )); then version="v$PANEL_VERSION"; gap=$((gap + 5)); fi
+    if (( gap < 1 )); then version=面板; gap=8; fi
+    if (( PU_AVAILABLE )); then label=查看更新; mark=↑
+    elif [[ $status == 已是最新 || $status == 更新完成 ]]; then mark=●; fi
+
+    # Status strings contain ASCII, full-width Chinese and a single-cell ellipsis.
+    local LC_ALL=C text=${status//…/.} ascii used
+    ascii=${text//[! -~]/}
+    used=$((14 + ${#ascii} + (${#text} - ${#ascii}) * 2 / 3))
+    if (( (col && used + 2 > col) || used + 5 > width )); then
+        case $status in
+            可更新至*|有新修订*) status=发现新版; used=22 ;;
+        esac
+    fi
+    printf '  %s%s%s%*s%s%s %s%s' "$PU_DIM" "$version" "$PU_END" "$gap" '' "$PU_COLOR" "$mark" "$status" "$PU_END"
+    if (( col > 0 )); then
+        (( col >= used + 2 )) || col=$((used + 2))
+        printf '%*s%s[U]%s %s\n' "$((col - used))" '' "$PU_ACCENT" "$PU_END" "$label"
+    elif (( used + 5 <= width )); then
+        printf '%*s%s[U]%s\n' "$((width - used - 3))" '' "$PU_ACCENT" "$PU_END"
+    else
+        printf '\n  %s[U]%s %s\n' "$PU_ACCENT" "$PU_END" "$label"
+    fi
 }
 
 pu_details() {
