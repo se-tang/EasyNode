@@ -1,76 +1,134 @@
 <div align="center">
 
-# 🌸 EasyNode
+# EasyNode
 
-**一台 NAT 小鸡，一条命令，一个自动续命的节点 ✨**
-
-专为无公网 IP、无开放端口、低至 64MB 内存的 NAT VPS 设计的 VLESS + WS + Cloudflare Quick Tunnel 一键管理面板。
+**一台 NAT VPS，输入 `ea`，节点状态一目了然。**
 
 ![Version](https://img.shields.io/badge/version-v1.4.0-ff85a2?style=flat-square)
-![OS](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20Alpine-7ec8e3?style=flat-square)
+![OS](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20Alpine-87d7ff?style=flat-square)
 ![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64-b39ddb?style=flat-square)
 ![Core](https://img.shields.io/badge/Core-Xray%20%2B%20cloudflared-ffd166?style=flat-square)
 
+☁️ 无需公网 IP　·　🪶 64 MB 起　·　💗 故障自愈
+
+[快速开始](#start) · [面板操作](#panel) · [自动维护](#care) · [常见问题](#faq)
+
+<br>
+
+<img src="docs/images/ea-normal.png" width="720" alt="EasyNode 主面板示例：查看链路状态、守护任务和内存占用，按数字键管理节点与服务">
+
+<p>
+  <a href="docs/images/ea-normal.png">🖥️ 双栏面板</a>　·　
+  <a href="docs/images/ea-mobile.png">📱 窄屏面板</a>　·　
+  <a href="docs/images/ea-links.png">🔗 节点链接</a>
+</p>
+
 </div>
 
----
+<a id="start"></a>
 
 ## 🚀 快速开始
 
-以 `root` 执行（Alpine 需先 `apk add bash`），首次运行会自动安装并打开交互式终端面板：
+EasyNode 是一个纯 Bash 终端面板，通过 Cloudflare Quick Tunnel 连接 Xray（VLESS + WebSocket）。你不需要开放入站端口，也不用准备域名或证书。
+
+### 1. 打开面板
+
+以 `root` 登录服务器，确认已安装 `curl` 和 Bash（Alpine 可先执行 `apk add bash curl`）：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh | bash
+curl -fsSL https://raw.githubusercontent.com/se-tang/EasyNode/main/easynode.sh | bash
 ```
 
-日常管理直接输入快捷指令即可随时唤出面板：
+### 2. 部署并导入节点
 
-```bash
-ea
-```
+上面的命令只安装并打开面板。接下来，在面板中完成两步：
 
-进入面板后按数字即可完成全部操作：
-- **1. 部署 / 更新节点**：安装 Xray + Cloudflare 临时隧道 + 自愈守护，完成后高亮输出直连与优选链接（重跑保留原有 UUID、端口与路径）
-- **2. 查看 / 复制链接**：分别查看直连节点、优选节点（支持剪贴板复制与二维码导入）
-- **3. 切换优选地址**：自定义 Cloudflare 优选域名或 IPv4 / IPv6，自动同步到 `/etc/easynode/node-opt.txt`
-- **4. 重启 Xray / 隧道**：重启服务并自动刷新最新隧道域名到两个节点文件
-- **5. 自愈记录与日志**：查看健康体检摘要、3 个守护定时器状态及最近 5 条服务日志
-- **6. 卸载清理**：完整移除服务、守护、二进制、配置与自动创建的 Swap
+- <kbd>1</kbd> **部署节点**　按回车确认，等待部署完成。
+- <kbd>2</kbd> **导入客户端**　复制直连 / 优选链接，或用手机扫描二维码。
 
----
+> [!TIP]
+> 下次登录只需输入 `ea` 就能直接唤出面板，无需重新安装。
 
-## ✨ 核心特性
+<a id="panel"></a>
 
-- 🫧 **NAT 天然穿透**：出站建立 Cloudflare 临时隧道，免公网 IP、免开端口、免域名与证书
-- 🖥️ **纯 Bash 轻量面板**：不常驻后台、零额外内存占用，兼容 Debian / Ubuntu（systemd）与 Alpine（OpenRC），`amd64` / `arm64`
-- 💖 **三重守护自愈**：`health` 每分钟端到端体检并自动恢复假死；`watchdog` 每 3 分钟同步隧道新域名；`opt-node` 每 5 分钟刷新优选节点链接
-- 🪶 **64MB 小内存专精**：优先复用系统自带 `unzip` / `busybox` / `python3` / `bsdtar` 流式解压，避免小内存触发包管理器 OOM，自动建 Swap 并分挡限流
-- 🔒 **只恢复不重建**：UUID / 本地端口 / WS 路径持久化在 `/etc/easynode/info`，更新或自愈不改动客户端基础配置
+## 🎛️ 面板操作
 
----
+按 <kbd>Enter</kbd> 选择默认项（首次部署为 <kbd>1</kbd>，部署后为 <kbd>2</kbd>）；按 <kbd>0</kbd> 返回或退出。
 
-## 🍡 内存挡位自适应
+| 按键 | 操作 | 说明 |
+|:---:|:---|:---|
+| <kbd>1</kbd> | 部署 / 更新节点 | 更新时沿用已有的 UUID、本地端口和 WebSocket 路径。 |
+| <kbd>2</kbd> | 查看 / 复制链接 | 选择直连、优选或二维码；终端不支持剪贴板写入时可直接框选复制。 |
+| <kbd>3</kbd> | 切换优选地址 | 输入优选域名、IPv4 或 IPv6 地址，自动更新优选链接。 |
+| <kbd>4</kbd> | 重启 Xray / 隧道 | 重启双服务，获取新隧道域名后同步更新两种链接。 |
+| <kbd>5</kbd> | 自愈记录与日志 | 查看最近一次体检结果、守护任务状态和最近 5 条服务日志。 |
+| <kbd>6</kbd> | 卸载清理 | 确认后移除服务、守护任务、二进制文件和配置。 |
 
-按实测可用内存（下浮 15% 再减 12MB 容差）自动落挡，为 `xray` 与 `cloudflared` 设置 `GOMEMLIMIT`、`MemoryHigh` 与 `MemoryMax`：
+> [!WARNING]
+> 卸载时脚本还会尝试停用并删除 `/swapfile`（即使它并非由 EasyNode 创建）。若系统依赖该文件，请先检查 Swap 配置。
 
-| 标称内存 | Xray (`High / Max`) | Cloudflared (`High / Max`) |
-|:--|:--|:--|
+<a id="care"></a>
+
+## 💗 自动维护
+
+面板里的 **「自愈守护 3/3 正常」** 对应以下三个后台任务。退出面板后由 systemd 或 OpenRC 托管，面板本身不常驻、不占内存。
+
+| 间隔 | 任务 | 作用 |
+|:---|:---|:---|
+| 1 分钟 | `health` | 检查端到端链路，发现异常或假死时自动恢复服务。 |
+| 3 分钟 | `watchdog` | 检测临时隧道域名是否变化，及时更新本地记录。 |
+| 5 分钟 | `opt-node` | 根据当前隧道域名与优选地址刷新优选节点链接。 |
+
+<details>
+<summary>🪶 <strong>小内存主机如何分配内存？查看档位与 Swap 策略</strong></summary>
+
+<br>
+
+脚本根据系统实测内存自动落档（下浮 15% 再减 12 MB 容差）。下表为 systemd 下两个服务的 `MemoryHigh / MemoryMax` 限制，不代表实际占用：
+
+| 内存档位 | Xray | cloudflared |
+|:---|:---|:---|
 | 64 MB | `32M / 40M` | `36M / 44M` |
 | 128 MB | `48M / 56M` | `52M / 64M` |
 | 256 MB | `72M / 88M` | `80M / 96M` |
 | 512 MB | `96M / 128M` | `80M / 112M` |
-| 1 GB+ | `256M / 384M` | `128M / 256M` |
+| 1 GB 及以上 | `256M / 384M` | `128M / 256M` |
+
+总内存不超过 512 MB 且 Swap 不足 256 MB 时，脚本会尝试创建 `/swapfile`（容器禁 `swapon` 时自动跳过）；64 MB 小内存环境会自动复用系统自带解压工具并跳过可选组件安装，避免触发包管理器 OOM。
+
+</details>
+
+<a id="faq"></a>
+
+## 💬 常见问题
+
+<details>
+<summary>🔌 <strong>面板显示正常，为什么客户端连不上？</strong></summary>
+
+<br>
+
+临时隧道重建后，客户端可能仍在使用旧域名。按 <kbd>2</kbd> 重新导入最新链接即可；若仍无法连接，按 <kbd>5</kbd> 查看体检结果与日志。
+
+</details>
+
+<details>
+<summary>🌐 <strong>隧道域名可以固定吗？</strong></summary>
+
+<br>
+
+Quick Tunnel 使用临时域名。EasyNode 会自动同步服务器上的链接，但不会改动已导入客户端的配置。需要固定域名请使用自有域名 + Cloudflare Named Tunnel。
+
+</details>
+
+<details>
+<summary>⚡ <strong>直连和优选怎么选？</strong></summary>
+
+<br>
+
+先试直连；若延迟偏高或速度慢，按 <kbd>3</kbd> 更换当地低延迟优选地址，再按 <kbd>2</kbd> 导入优选链接。实际速度取决于客户端、Cloudflare 边缘节点与 VPS 之间的线路质量。
+
+</details>
 
 ---
 
-## 💭 常见问题
-
-- **连不上怎么办？** 输入 `ea` 查看顶部状态或选 `5` 看日志；若服务正常但连不上，通常是临时隧道切换了域名，选 `2` 重新复制最新直连或优选链接导入即可。
-- **临时隧道域名能固定吗？** 不能，Quick Tunnel 每次重建会话都会分配新域名；需要固定域名请使用自有域名的 Cloudflare Named Tunnel。
-- **速度表现如何？** 流量走 Cloudflare 中转，定位为轻量备用节点；在面板选 `3` 换成当地低延迟 CF 优选 IP/域名可明显改善体验，上限取决于小鸡到 CF 边缘节点的线路质量。
-
----
-
-## 📜 免责声明
-
-本项目仅供学习与技术交流使用，请遵守当地法律法规及服务商条款，使用后果由使用者自行承担。
+本项目仅供学习与技术交流。请遵守当地法律法规及服务商条款，使用后果由使用者自行承担。
