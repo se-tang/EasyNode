@@ -4,6 +4,11 @@
 
 **NAT VPS 上部署节点，手机扫码导入。**
 
+![Version](https://img.shields.io/badge/version-v1.5.0-ff85a2?style=flat-square)
+![OS](https://img.shields.io/badge/OS-Debian%20%7C%20Ubuntu%20%7C%20Alpine-87d7ff?style=flat-square)
+![Arch](https://img.shields.io/badge/Arch-amd64%20%7C%20arm64-b39ddb?style=flat-square)
+![Core](https://img.shields.io/badge/Core-Xray%20%2B%20cloudflared-ffd166?style=flat-square)
+
 ☁️ 无需公网 IP　·　🪶 64 MB 起　·　💗 链路自愈
 
 <img src="docs/images/ea-normal.png" width="680" alt="EasyNode 主面板，显示链路状态、自愈守护和内存占用">
