@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Offline release, install and rollback tests. No real host paths or services.
 set -euo pipefail
+if [[ ${1:-} != --source ]]; then bash "$0" --source; fi
 cd "$(dirname "$0")/.."
 root=$(mktemp -d)
 trap 'rm -rf -- "$root"' EXIT
 mkdir "$root/repo" "$root/public"
 openssl genrsa -out "$root/test.pem" 2048 2>/dev/null
 pub=$(openssl pkey -in "$root/test.pem" -pubout | openssl base64 -A)
+if [[ ${1:-} == --source ]]; then pub=''; fi
 commit=0123456789012345678901234567890123456789
 cp -r easynode.sh scripts "$root/repo/"
 cd "$root/repo"
@@ -35,24 +37,45 @@ curl() {
 }
 systemctl() { echo unexpected >> "$root/events"; return 1; }
 rc-service() { echo unexpected >> "$root/events"; return 1; }
-release() { bash scripts/release.sh "$root/pub" "$1" "$commit" '改进面板显示' < "$root/test.pem"; }
+release() {
+    bash scripts/release.sh "$root/pub" "$1" "$commit" '改进面板显示' < "$root/test.pem"
+    if [[ -z $PANEL_KEY ]]; then
+        cp easynode.sh "$root/pub/easynode.sh"
+    fi
+}
 pu_init
 pu_owned
 pu_ask <<< '' >/dev/null
 [[ $(<"$PU_DIR/mode") == off ]]
+release 11
 pu_menu <<< $'3\n0' >/dev/null
+[[ $PU_STATUS == 已是最新 && -z $PU_PID ]]
 pu_init
 [[ $PU_AUTO == on && $(stat -c %a "$PU_DIR") == 700 ]]
 pu_mode off
-release 11
 cp "$root/pub/version" "$root/old-version"
 pu_check normal
 pu_finish
 [[ $PU_STATUS == 已是最新 ]]
 pu_check normal
 [[ -z $PU_PID && $(wc -l < "$root/requests") == 1 ]]
-touch -d '7 hours ago' "$PU_DIR/stable"
+# Entering U refreshes a valid cache once. Redrawing after a toggle does not.
+touch -d '5 hours ago' "$PU_DIR/stable"
+old_time=$(stat -c %Y "$PU_DIR/stable")
+pu_menu <<< $'3\n3\n0' >/dev/null
+[[ $(wc -l < "$root/requests") == 2 && $PU_AUTO == off ]]
+[[ $(stat -c %Y "$PU_DIR/stable") -gt $old_time && $PU_WHEN == "$(date -r "$PU_DIR/stable" '+%m-%d %H:%M')" ]]
+pu_check normal
+[[ -z $PU_PID && $(wc -l < "$root/requests") == 2 ]]
+pu_menu <<< $'1\n0' >/dev/null
+[[ $(wc -l < "$root/requests") == 4 ]]
+# A failed check must not renew the previous six-hour window.
+touch -d '5 hours ago' "$PU_DIR/stable"
+old_time=$(stat -c %Y "$PU_DIR/stable")
 offline=1
+pu_menu <<< 0 >/dev/null
+[[ $PU_STATUS == 检查失败 && $(stat -c %Y "$PU_DIR/stable") == "$old_time" ]]
+touch -d '7 hours ago' "$PU_DIR/stable"
 pu_check normal
 pu_finish
 [[ $PU_STATUS == 检查失败 && $PU_AVAILABLE == 0 ]]
@@ -65,15 +88,28 @@ pu_check force
 pu_finish
 [[ $PU_STATUS == 校验失败 && $PU_AVAILABLE == 0 ]]
 release 12
-pu_check force
-pu_finish
+# The old cache is still valid, but entering the menu must find r12.
+touch "$PU_DIR/stable"
+pu_check normal
+[[ $PU_NEXT == 11 && -z $PU_PID ]]
+pu_menu <<< 0 > "$root/fresh"
+grep -q '立即更新' "$root/fresh"
 [[ $PU_NEXT == 12 && $PU_AVAILABLE == 1 && $PU_STATUS == 有新修订* ]]
-(
-    PANEL_KEY=''
-    pu_check normal
-    [[ $PU_STATUS == 发现新版 && $PU_AVAILABLE == 0 && -z $PU_NOTE ]]
+if [[ -z $pub ]]; then
+    [[ -z $PU_NOTE && $PU_HASH =~ ^0{64}$ ]]
+    # A different release with the same all-zero bundle hash cannot be installed.
+    sed -i 's/ 12 / 13 /' "$PU_DIR/stable"
     if pu_apply manual; then exit 1; fi
-)
+    cp "$root/pub/version" "$PU_DIR/stable"
+else
+    # A signed client must never switch to unsigned source on verification failure.
+    sed -i '3cunsigned' "$root/pub/version"
+    pu_check force
+    pu_finish
+    [[ $PU_STATUS == 校验失败 && $PU_AVAILABLE == 0 ]]
+    release 12
+    pu_check normal
+fi
 cp "$root/pub/version" "$root/current"
 cp "$root/old-version" "$root/pub/version"
 pu_check force
@@ -81,7 +117,7 @@ pu_finish
 [[ $PU_STATUS == 发布版本过旧 && $PU_AVAILABLE == 0 ]]
 cp "$root/current" "$root/pub/version"
 pu_check normal
-pu_menu <<< $'2\n\n0' >/dev/null
+pu_menu <<< $'0' >/dev/null
 pu_owned
 if pu_apply auto; then exit 1; fi
 cp "$PU_EXE" "$root/original"
@@ -91,11 +127,18 @@ pu_check force
 cat "$root/original" > "$PU_EXE"
 pu_check normal
 pu_owned
-cp "$root/pub/$commit.tar.gz" "$root/archive"
-echo bad >> "$root/pub/$commit.tar.gz"
-if pu_apply manual; then exit 1; fi
+if [[ -z $pub ]]; then
+    # A valid script with different content must be rejected before its probe.
+    sed -i '/^DEF_CHOICE=1$/i # not released yet' "$root/pub/easynode.sh"
+    rc=0
+    pu_apply manual || rc=$?
+    [[ $rc == 5 ]]
+else
+    echo bad >> "$root/pub/$commit.tar.gz"
+    if pu_apply manual; then exit 1; fi
+fi
 pu_owned
-cp "$root/archive" "$root/pub/$commit.tar.gz"
+release 12
 # Simulate a failure only at the post-install probe, after replacing every file.
 (
     pu_probe() { [[ $1 != "$PU_EXE" ]]; }
@@ -116,17 +159,50 @@ done
 chmod 755 "$root/mock/"*
 shortcut="$root/public/bin/easynode"
 touch -d '7 hours ago' "$PU_DIR/stable"
+before=$(wc -l < "$root/requests")
 script -qec "bash '$shortcut'" /dev/null <<< $'u\n0\n0' > "$root/menu"
 grep -q '立即更新' "$root/menu"
-pu_mode on
+[[ $(wc -l < "$root/requests") == $((before + 1)) ]]
+# One numeric choice installs and reopens the new panel, without a y/N prompt.
+script -qec "bash '$shortcut'" /dev/null <<< $'U\n2\n0' > "$root/manual"
+grep -q '更新完成' "$root/manual"
+[[ $(bash "$PU_EXE" --panel-probe) == "$PU_PROJECT $PANEL_VERSION 12 $pub" ]]
+PANEL_REV=12
+pu_owned
+pu_check normal
+[[ $PU_STATUS == 已是最新 && $PU_AVAILABLE == 0 ]]
+pu_menu <<< $'3\n0' >/dev/null
+[[ $PU_AUTO == on ]]
+release 13
+pu_check force
+pu_finish
+[[ $PU_NEXT == 13 && $PU_AVAILABLE == 1 ]]
 script -qec "bash '$shortcut'" /dev/null <<< $'U\n0\n0' > "$root/screen"
 [[ $(grep -c '正在验证并更新面板' "$root/screen") == 1 ]]
 grep -q '更新完成' "$root/screen"
 grep -q '关闭自动更新' "$root/screen"
-PANEL_REV=12
+PANEL_REV=13
 pu_owned
 pu_check normal
 [[ $PU_STATUS == 已是最新 && $PU_AVAILABLE == 0 && ! -f $root/events ]]
-[[ $(bash "$PU_EXE" --panel-probe) == "$PU_PROJECT $PANEL_VERSION 12 $pub" ]]
+[[ $(bash "$PU_EXE" --panel-probe) == "$PU_PROJECT $PANEL_VERSION 13 $pub" ]]
 [[ $(<"$PU_DIR/mode") == on ]]
-echo "$PU_PROJECT update tests passed"
+if [[ -z $pub ]]; then
+    # First signed release: require a real signature under the key in main.
+    pub=$(openssl pkey -in "$root/test.pem" -pubout | openssl base64 -A)
+    sed -i "s|^PANEL_KEY=.*|PANEL_KEY='$pub'|" "$target"
+    release 14
+    cp "$root/pub/version" "$root/signed"
+    sed -i '2cchanged' "$root/pub/version"
+    pu_check force
+    pu_finish
+    [[ $PU_AVAILABLE == 1 && -z $PU_NOTE ]]
+    if pu_apply manual; then exit 1; fi
+    pu_owned
+    cp "$root/signed" "$root/pub/version"
+    pu_check force
+    pu_finish
+    pu_apply manual
+    [[ $(bash "$PU_EXE" --panel-probe) == "$PU_PROJECT $PANEL_VERSION 14 $pub" ]]
+fi
+echo "$PU_PROJECT ${1:-signed} update tests passed"

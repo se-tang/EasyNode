@@ -18,7 +18,7 @@ version=$(sed -n 's/^PANEL_VERSION=//p' "$meta")
 [[ $version =~ ^[0-9]{1,4}(\.[0-9]{1,4}){1,2}$ ]]
 key=$(sed -n "s/^PANEL_KEY='\([^']*\)'$/\1/p" "$meta")
 if [[ -z $key ]]; then
-    # No trust anchor yet. Publish a version notice only, without executable assets.
+    # Source clients verify the official main scripts against this digest.
     printf '%s stable %s %s %s %064d %s\n\nunsigned\n' "$project" "$version" "$revision" "$commit" 0 "${source_hash%% *}" > "$out/version"
     exit 0
 fi
