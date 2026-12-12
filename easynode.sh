@@ -1434,105 +1434,64 @@ cat > /usr/local/bin/ea <<'PEOF'
 set -u
 
 BASE_DIR="/etc/easynode"
-VERSION="1.4.0"
-BOX_W=62
-
-# 颜色：仅绿/黄/红；非终端或 NO_COLOR 时关闭
-if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
-    GREEN=$'\033[32m'
-    YELLOW=$'\033[33m'
-    RED=$'\033[31m'
-    RESET=$'\033[0m'
-    HL_DIRECT='\033[1;32m'
-    HL_OPT='\033[1;36m'
-    HL_RESET='\033[0m'
-else
-    GREEN=""
-    YELLOW=""
-    RED=""
-    RESET=""
-    HL_DIRECT=""
-    HL_OPT=""
-    HL_RESET=""
+# 只使用终端前景色，保留用户的背景和字体设置。
+PINK='' CYAN='' MUTED='' RULE='' GREEN='' YELLOW='' RED='' BOLD='' RESET=''
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ] && [ "${TERM:-}" != dumb ]; then
+    BOLD=$'\033[1m' RESET=$'\033[0m'
+    case "${TERM:-}:${COLORTERM:-}" in
+        *256color*|*:truecolor|*:24bit)
+            PINK=$'\033[38;5;211m' CYAN=$'\033[38;5;117m'
+            MUTED=$'\033[38;5;146m' RULE=$'\033[38;5;60m'
+            GREEN=$'\033[38;5;114m' YELLOW=$'\033[38;5;221m' RED=$'\033[38;5;203m' ;;
+        *)
+            PINK=$'\033[35m' CYAN=$'\033[36m' MUTED=$'\033[2m' RULE=$MUTED
+            GREEN=$'\033[32m' YELLOW=$'\033[33m' RED=$'\033[31m' ;;
+    esac
 fi
+HL_DIRECT="${BOLD}${GREEN}" HL_OPT="${BOLD}${CYAN}" HL_RESET=$RESET
 
-# 基于 POSIX od 的原始字节解码：兼容 glibc (Debian) 与 musl (Alpine)，零子进程开销
-_CW=1
-char_width(){
-    local cp="$1"
-    _CW=1
-    if [ "$cp" -ge 4352 ] && [ "$cp" -le 4447 ]; then _CW=2; return; fi
-    if [ "$cp" -ge 11904 ] && [ "$cp" -le 42191 ]; then _CW=2; return; fi
-    if [ "$cp" -ge 44032 ] && [ "$cp" -le 55215 ]; then _CW=2; return; fi
-    if [ "$cp" -ge 63744 ] && [ "$cp" -le 64255 ]; then _CW=2; return; fi
-    if [ "$cp" -ge 65040 ] && [ "$cp" -le 65135 ]; then _CW=2; return; fi
-    if [ "$cp" -ge 65280 ] && [ "$cp" -le 65376 ]; then _CW=2; return; fi
-    if [ "$cp" -ge 65504 ] && [ "$cp" -le 65510 ]; then _CW=2; return; fi
-    if [ "$cp" -ge 131072 ] && [ "$cp" -le 262143 ]; then _CW=2; return; fi
+panel_start(){
+    local rows cols=''
+    if [ -t 1 ]; then
+        read -r rows cols < <(stty size 2>/dev/null </dev/tty) || cols=''
+        [ "${TERM:-}" != dumb ] && clear 2>/dev/null || true
+    fi
+    [[ $cols =~ ^[1-9][0-9]*$ ]] || cols=${COLUMNS:-80}
+    [[ $cols =~ ^[1-9][0-9]*$ ]] || cols=80
+    PANEL_W=$((cols - 4))
+    (( PANEL_W > 68 )) && PANEL_W=68
+    (( PANEL_W < 1 )) && PANEL_W=1
+    WIDE=0
+    (( PANEL_W >= 56 )) && WIDE=1
+    COL=$((PANEL_W / 2 + 1))
+    printf '\n'
 }
 
-# 将字符串（可含 ANSI 颜色）按目标显示宽度截断并右侧补空格
-pad(){
-    local s="$1" target="$2"
-    local -a bytes
-    local out="" w=0 i=0 n b1 b2 b3 b4 cp clen=1 has_ansi=0
-    bytes=($(printf '%s' "$s" | od -A n -t u1))
-    n=${#bytes[@]}
-    while [ "$i" -lt "$n" ]; do
-        b1=${bytes[$i]}
-        if [ "$b1" -eq 27 ] && [ $((i + 1)) -lt "$n" ] && [ "${bytes[$((i+1))]}" -eq 91 ]; then
-            local seq="\x1b["
-            i=$((i + 2))
-            while [ "$i" -lt "$n" ]; do
-                local cb=${bytes[$i]}
-                seq+=$(printf '\\x%02x' "$cb")
-                i=$((i + 1))
-                if { [ "$cb" -ge 65 ] && [ "$cb" -le 90 ]; } || { [ "$cb" -ge 97 ] && [ "$cb" -le 122 ]; }; then
-                    break
-                fi
-            done
-            out+="$seq"
-            has_ansi=1
-            continue
-        fi
-        if [ "$b1" -lt 128 ]; then
-            clen=1; _CW=1
-        elif [ "$b1" -lt 224 ] && [ $((i + 1)) -lt "$n" ]; then
-            clen=2; _CW=1
-        elif [ "$b1" -lt 240 ] && [ $((i + 2)) -lt "$n" ]; then
-            clen=3
-            b2=${bytes[$((i+1))]}; b3=${bytes[$((i+2))]}
-            cp=$(( ((b1 & 15) << 12) | ((b2 & 63) << 6) | (b3 & 63) ))
-            char_width "$cp"
-        elif [ $((i + 3)) -lt "$n" ]; then
-            clen=4
-            b2=${bytes[$((i+1))]}; b3=${bytes[$((i+2))]}; b4=${bytes[$((i+3))]}
-            cp=$(( ((b1 & 7) << 18) | ((b2 & 63) << 12) | ((b3 & 63) << 6) | (b4 & 63) ))
-            char_width "$cp"
-        else
-            clen=1; _CW=1
-        fi
-        if [ $((w + _CW)) -gt "$target" ]; then
-            break
-        fi
-        local j=0
-        while [ "$j" -lt "$clen" ]; do
-            out+=$(printf '\\x%02x' "${bytes[$((i + j))]}")
-            j=$((j + 1))
-        done
-        w=$((w + _CW))
-        i=$((i + clen))
-    done
-    printf '%b' "$out"
-    [ "$has_ansi" -eq 1 ] && printf '%s' "$RESET"
-    local pad_n=$((target - w))
-    [ "$pad_n" -gt 0 ] && printf '%*s' "$pad_n" ""
+rule(){
+    local line
+    printf -v line '%*s' "$PANEL_W" ''
+    printf '  %s%s%s\n' "$RULE" "${line// /─}" "$RESET"
 }
 
-box_top(){    printf '╭──────────────────────────────────────────────────────────────╮\n'; }
-box_sep(){    printf '├──────────────────────────────────────────────────────────────┤\n'; }
-box_bottom(){ printf '╰──────────────────────────────────────────────────────────────╯\n'; }
-box_line(){   printf '│%s│\n' "$(pad "$1" "$BOX_W")"; }
+# 左栏只放固定宽度的内容，地址等可变长度字段独占一行。
+pair(){
+    if (( WIDE )); then
+        printf '  %s%*s%s\n' "$1" "$((COL - $2))" '' "$3"
+    else
+        printf '  %s\n  %s\n' "$1" "$3"
+    fi
+}
+
+page_title(){
+    panel_start
+    printf '  %s%sEasyNode%s  %s/%s  %s%s%s\n' "$BOLD" "$PINK" "$RESET" "$MUTED" "$RESET" "${2:-$BOLD}" "$1" "$RESET"
+    rule
+    printf '\n'
+}
+
+menu_prompt(){
+    printf '\n  %s❯%s 输入编号  %s回车选 %s · 0 %s%s  ' "$CYAN" "$RESET" "$MUTED" "$1" "$2" "$RESET"
+}
 
 detect_init_mode(){
     if command -v systemctl >/dev/null 2>&1; then
@@ -1598,14 +1557,14 @@ render_main_panel(){
     h_dom=$(json_val "$BASE_DIR/health.json" "domain")
     h_cf_rst=$(json_val "$BASE_DIR/health.json" "cloudflared_restarts")
     [ -n "$h_cf_rst" ] || h_cf_rst=0
-    cur_dom=$(tr -d ' \t\r\n' < "$BASE_DIR/tunnel.domain" 2>/dev/null || true)
+    cur_dom=$(tr -d ' \t\r\n' 2>/dev/null < "$BASE_DIR/tunnel.domain" || true)
     if [ -n "$cur_dom" ] && [ -n "$h_dom" ] && [ "$h_dom" != "$cur_dom" ]; then
         h_status=""
     fi
     h_rel=$(rel_time "$h_checked")
 
     # 内存占用（MB）
-    local mem_total=0 mem_avail=0 mem_used=0 mem_pct=0 mem_color="$GREEN" mem_str="未知"
+    local mem_total=0 mem_avail=0 mem_used=0 mem_pct=0 mem_color="$CYAN" mem_str="未知"
     if [ -r /proc/meminfo ]; then
         mem_total=$(awk '/^MemTotal:/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)
         mem_avail=$(awk '/^MemAvailable:/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)
@@ -1621,7 +1580,7 @@ render_main_panel(){
             elif [ "$mem_pct" -gt 70 ]; then
                 mem_color="$YELLOW"
             fi
-            mem_str="${mem_color}${mem_used} / ${mem_total} MB${RESET}"
+            mem_str="${mem_used} / ${mem_total} MB"
         fi
     fi
 
@@ -1643,77 +1602,95 @@ render_main_panel(){
         is_unit_active "easynode-health" "openrc" && timer_ok=$((timer_ok + 1))
         is_unit_active "easynode-opt-node" "openrc" && timer_ok=$((timer_ok + 1))
     fi
-    if [ "$timer_ok" -eq 3 ]; then
-        guard_str="${GREEN}3 个定时器正常${RESET}"
-    elif [ "$timer_ok" -gt 0 ]; then
-        guard_str="${YELLOW}${timer_ok}/3 个定时器正常${RESET}"
-    else
-        guard_str="${RED}守护未运行${RESET}"
-    fi
+    case "$timer_ok" in
+        3) guard_str="${GREEN}3/3 正常${RESET}" ;;
+        0) guard_str="${RED}0/3 停止${RESET}" ;;
+        *) guard_str="${YELLOW}${timer_ok}/3 正常${RESET}" ;;
+    esac
 
-    # 域名变更时间
-    local dom_updated="" dom_rel="未知"
+    local dom_updated dom_rel="未知"
     if [ -f "$BASE_DIR/tunnel.meta" ]; then
         dom_updated=$(sed -n 's/^updated=//p' "$BASE_DIR/tunnel.meta" 2>/dev/null | head -n1)
         dom_rel=$(rel_time "$dom_updated")
     fi
 
-    # 顶部状态行（未部署 / 正常 / 等待 / 异常）
-    local status_line="" is_error=0 deployed=1
-    local xray_str cf_str
-
+    local state detail xray_str cf_str guard_width=18
+    DEF_CHOICE=2
     if [ ! -f "$BASE_DIR/info" ]; then
-        deployed=0
-        xray_str="${YELLOW}未安装${RESET}"
-        cf_str="${YELLOW}未安装${RESET}"
-        guard_str="${YELLOW}未启用${RESET}"
-        status_line="  ${YELLOW}! 未部署${RESET}     尚未安装节点服务，请选 1 一键部署"
+        DEF_CHOICE=1
+        state="${YELLOW}○ 尚未部署${RESET}"
+        detail="选择 1 部署节点"
+        xray_str="${MUTED}未安装${RESET}"
+        cf_str=$xray_str
+        guard_str="${MUTED}未启用${RESET}"
+        guard_width=16
     else
-        [ "$xray_ok" -eq 1 ] && xray_str="${GREEN}运行中${RESET}" || xray_str="${RED}已停止${RESET}"
-
-        if [ "$xray_ok" -eq 1 ] && [ "$cf_ok" -eq 1 ] && [ "$h_status" = "ok" ]; then
-            cf_str="${GREEN}在线${RESET}"
-            status_line="  ${GREEN}✓ 运行正常${RESET}   隧道在线 · 链路校验通过 · ${h_rel}"
-        elif [ "$xray_ok" -eq 1 ] && [ "$cf_ok" -eq 1 ] && [ -z "$h_status" ]; then
-            cf_str="${YELLOW}校验中${RESET}"
-            status_line="  ${YELLOW}! 链路校验中${RESET}   隧道刚创建，等待首次体检"
-        else
-            is_error=1
-            [ "$cf_ok" -eq 1 ] && cf_str="${RED}无响应${RESET}" || cf_str="${RED}已停止${RESET}"
+        xray_str="${GREEN}运行中${RESET}"
+        cf_str="${GREEN}运行中${RESET}"
+        if (( !xray_ok || !cf_ok )); then
+            state="${RED}● 服务异常${RESET}"
+            (( xray_ok )) || xray_str="${RED}已停止${RESET}"
+            (( cf_ok )) || cf_str="${RED}已停止${RESET}"
+            detail="4 重启服务 · 5 查看日志"
+        elif [ -z "$h_status" ]; then
+            state="${YELLOW}○ 等待校验${RESET}"
+            detail="等待首次链路体检"
+        elif [ "$h_status" != ok ]; then
+            state="${RED}● 链路异常${RESET}"
+            detail="4 重启服务 · 5 查看日志"
             if [ "$h_cf_rst" -gt 0 ]; then
-                status_line="  ${RED}✗ 隧道无响应${RESET}   已自动恢复 ${h_cf_rst} 次仍失败"
-            else
-                status_line="  ${RED}✗ 隧道无响应${RESET}   服务或链路异常，请排查"
+                detail="隧道已重启 ${h_cf_rst} 次 · 5 查日志"
             fi
+        elif (( timer_ok < 3 )); then
+            state="${YELLOW}● 守护异常${RESET}"
+            detail="链路正常 · 5 查看守护状态"
+        else
+            state="${GREEN}● 运行正常${RESET}"
+            detail="链路校验通过 · ${h_rel}"
         fi
     fi
 
-    [ -t 1 ] && clear 2>/dev/null || true
-    box_top
-    box_line "    EasyNode v${VERSION} :: NAT VPS 一键节点面板"
-    box_sep
-    box_line "$status_line"
-    box_sep
-    box_line "$(pad "  Xray      : ${xray_str}" 30)隧道      : ${cf_str}"
-    box_line "$(pad "  内存      : ${mem_str}" 30)优选地址  : ${opt_dom}"
-    box_line "$(pad "  自愈守护  : ${guard_str}" 30)域名变更  : ${dom_rel}"
-    box_bottom
-    printf '%s%s\n' "$(pad '  1. 部署 / 更新节点' 31)" "4. 重启 Xray / 隧道"
-    printf '%s%s\n' "$(pad '  2. 查看 / 复制链接' 31)" "5. 自愈记录与日志"
-    printf '%s%s\n' "$(pad '  3. 切换优选地址' 31)" "6. 卸载清理"
-    echo "  0. 退出"
-    if [ "$is_error" -eq 1 ]; then
-        echo
-        echo -e "  ${RED}建议：选 4 重启隧道；仍失败请选 5 查看日志${RESET}"
+    panel_start
+    pair "${BOLD}${PINK}EasyNode${RESET}    ${state}" 22 "${MUTED}${detail}${RESET}"
+    rule
+    pair "${MUTED}Xray      ${RESET}${xray_str}" 16 "${MUTED}隧道服务  ${RESET}${cf_str}"
+    pair "${MUTED}自愈守护  ${RESET}${guard_str}" "$guard_width" "${MUTED}域名变更  ${RESET}${dom_rel}"
+    printf '  %s优选地址  %s%s\n' "$MUTED" "$RESET" "$opt_dom"
+    printf '  %s内存占用  %s' "$MUTED" "$RESET"
+    if (( mem_total > 0 )); then
+        if (( WIDE )); then
+            local fill rest cells=$(((mem_pct * 16 + 50) / 100))
+            printf -v fill '%*s' "$cells" ''
+            printf -v rest '%*s' "$((16 - cells))" ''
+            printf '%s%s%s%s%s  ' "$mem_color" "${fill// /━}" "$RULE" "${rest// /─}" "$RESET"
+        fi
+        printf '%s%3d%%%s   ' "$mem_color" "$mem_pct" "$RESET"
     fi
-    echo
-    DEF_CHOICE=2
-    [ "$deployed" -eq 0 ] && DEF_CHOICE=1
+    printf '%s\n' "$mem_str"
+    printf '\n'
+    rule
+    local k1="${CYAN}[1]${RESET}" k2="${CYAN}[2]${RESET}"
+    if (( DEF_CHOICE == 1 )); then
+        k1="${BOLD}${PINK}[1]${RESET}"
+    else
+        k2="${BOLD}${PINK}[2]${RESET}"
+    fi
+    local one="$k1  部署 / 更新节点" two="$k2  查看 / 复制链接" three="${CYAN}[3]${RESET}  切换优选地址"
+    local four="${CYAN}[4]${RESET}  重启 Xray / 隧道" five="${CYAN}[5]${RESET}  自愈记录与日志" six="${RED}[6]${RESET}  卸载清理"
+    if (( WIDE )); then
+        pair "${BOLD}节点管理${RESET}" 8 "${BOLD}服务维护${RESET}"
+        printf '\n'
+        pair "$one" 20 "$four"
+        pair "$two" 20 "$five"
+        pair "$three" 17 "$six"
+    else
+        printf '  %s\n' "$one" "$two" "$three" "$four" "$five" "$six"
+    fi
 }
 
 pause_back(){
     echo
-    printf '  按回车返回...'
+    printf '  %s❯%s 按回车返回  ' "$CYAN" "$RESET"
     read -r _ || exit 0
 }
 
@@ -1731,25 +1708,20 @@ copy_osc52(){
 
 page_nodes(){
     local init_mode tunnel_dom opt_dom direct_link opt_link sub qr_choice
-    tunnel_dom=$(tr -d ' \t\r\n' < "$BASE_DIR/tunnel.domain" 2>/dev/null || true)
+    tunnel_dom=$(tr -d ' \t\r\n' 2>/dev/null < "$BASE_DIR/tunnel.domain" || true)
     [ -n "$tunnel_dom" ] || tunnel_dom="未知"
-    opt_dom=$(tr -d ' \t\r\n' < "$BASE_DIR/opt-domain" 2>/dev/null || echo "cf.090227.xyz")
+    opt_dom=$(tr -d ' \t\r\n' 2>/dev/null < "$BASE_DIR/opt-domain" || echo "cf.090227.xyz")
     [ -n "$opt_dom" ] || opt_dom="cf.090227.xyz"
 
     direct_link=$(cat "$BASE_DIR/node.txt" 2>/dev/null || true)
     opt_link=$(cat "$BASE_DIR/node-opt.txt" 2>/dev/null || true)
 
     while true; do
-        [ -t 1 ] && clear 2>/dev/null || true
-        echo
-        echo "  [节点链接]"
-        echo
-        echo "  1. 直连节点   (默认使用，${tunnel_dom})"
-        echo "  2. 优选节点   (速度慢时换这个，${opt_dom})"
-        echo "  3. 显示二维码  (手机扫码导入)"
-        echo "  0. 返回主菜单"
-        echo
-        printf '❯ 请选择 [默认: 1]: '
+        page_title '节点链接'
+        printf '  %s[1]%s  复制直连链接\n       %s%s%s\n\n' "$PINK" "$RESET" "$MUTED" "$tunnel_dom" "$RESET"
+        printf '  %s[2]%s  复制优选链接\n       %s%s%s\n\n' "$CYAN" "$RESET" "$MUTED" "$opt_dom" "$RESET"
+        printf '  %s[3]%s  显示二维码\n       %s手机扫码导入%s\n' "$CYAN" "$RESET" "$MUTED" "$RESET"
+        menu_prompt 1 返回
         read -r sub || exit 0
         sub=${sub:-1}
         case "$sub" in
@@ -1832,13 +1804,11 @@ page_nodes(){
 
 page_switch_opt(){
     local cur_opt new_opt
-    cur_opt=$(tr -d ' \t\r\n' < "$BASE_DIR/opt-domain" 2>/dev/null || echo "cf.090227.xyz")
+    cur_opt=$(tr -d ' \t\r\n' 2>/dev/null < "$BASE_DIR/opt-domain" || echo "cf.090227.xyz")
     [ -n "$cur_opt" ] || cur_opt="cf.090227.xyz"
-    echo
-    echo "  [切换优选地址]"
-    echo "  当前优选地址: ${cur_opt}"
-    echo
-    printf '❯ 请输入新的优选域名或 IP（直接回车返回）: '
+    page_title '切换优选地址'
+    printf '  %s当前地址  %s%s\n\n' "$MUTED" "$RESET" "$cur_opt"
+    printf '  %s❯%s 新域名或 IP  %s回车返回%s  ' "$CYAN" "$RESET" "$MUTED" "$RESET"
     read -r new_opt || exit 0
     new_opt=$(printf '%s' "$new_opt" | tr -d ' \t\r\n')
     [ -n "$new_opt" ] || return 0
@@ -1860,10 +1830,9 @@ page_switch_opt(){
 page_restart_services(){
     local init_mode restart_at old_dom new_dom="" i uuid="" ws_path="" port="" node_line
     init_mode=$(detect_init_mode)
-    old_dom=$(tr -d ' \t\r\n' < "$BASE_DIR/tunnel.domain" 2>/dev/null || true)
+    old_dom=$(tr -d ' \t\r\n' 2>/dev/null < "$BASE_DIR/tunnel.domain" || true)
 
-    echo
-    echo "  [重启 Xray / 隧道]"
+    page_title '重启 Xray / 隧道'
     echo "  正在重启服务并等待新隧道域名..."
 
     restart_at=$(date +"%Y-%m-%d %H:%M:%S")
@@ -1918,18 +1887,16 @@ page_restart_services(){
 page_logs(){
     local init_mode h_status h_checked h_action h_xr h_cf t1 t2 t3
     init_mode=$(detect_init_mode)
-    [ -t 1 ] && clear 2>/dev/null || true
-    echo
-    echo "  [自愈记录与日志]"
-    echo
+    page_title '自愈记录与日志'
     if [ -f "$BASE_DIR/health.json" ]; then
         h_status=$(json_val "$BASE_DIR/health.json" "status")
         h_checked=$(json_val "$BASE_DIR/health.json" "checked")
         h_action=$(json_val "$BASE_DIR/health.json" "action")
         h_xr=$(json_val "$BASE_DIR/health.json" "xray_restarts")
         h_cf=$(json_val "$BASE_DIR/health.json" "cloudflared_restarts")
-        echo "  最近体检: ${h_checked:-未知} | 结果: ${h_status:-未知} | 动作: ${h_action:-none}"
-        echo "  累计重启: Xray ${h_xr:-0} 次 | Cloudflared ${h_cf:-0} 次"
+        printf '  %s最近体检  %s%s\n' "$MUTED" "$RESET" "${h_checked:-未知}"
+        printf '  %s体检结果  %s%s    %s动作  %s%s\n' "$MUTED" "$RESET" "${h_status:-未知}" "$MUTED" "$RESET" "${h_action:-none}"
+        printf '  %s累计重启  %sXray %s 次 · Cloudflared %s 次\n' "$MUTED" "$RESET" "${h_xr:-0}" "${h_cf:-0}"
     else
         echo "  尚无体检记录 (/etc/easynode/health.json 未生成)"
     fi
@@ -1945,9 +1912,10 @@ page_logs(){
     else
         t1="未知"; t2="未知"; t3="未知"
     fi
-    echo "  定时器状态: watchdog(${t1}) · health(${t2}) · opt-node(${t3})"
-    echo
-    echo "  [最近服务日志]"
+    printf '\n  %s守护任务%s\n' "$BOLD" "$RESET"
+    printf '  %swatchdog  %s%s\n  %shealth    %s%s\n  %sopt-node  %s%s\n' "$MUTED" "$RESET" "$t1" "$MUTED" "$RESET" "$t2" "$MUTED" "$RESET" "$t3"
+    printf '\n  %s最近服务日志%s\n' "$BOLD" "$RESET"
+    rule
     if [ "$init_mode" = "systemd" ] && command -v journalctl >/dev/null 2>&1; then
         journalctl -u easynode-xray -u easynode-cloudflared -n 5 --no-pager 2>/dev/null | sed 's/^/  /'
     elif [ -f /var/log/easynode-cloudflared.log ]; then
@@ -1960,8 +1928,7 @@ page_logs(){
 
 page_deploy(){
     local direct_link opt_link
-    echo
-    echo "  [部署 / 更新节点]"
+    page_title '部署 / 更新节点'
     if curl -fsSL "https://raw.githubusercontent.com/se-tang/easynode/main/easynode.sh" | bash -s -- deploy --no-panel; then
         direct_link=$(cat "$BASE_DIR/node.txt" 2>/dev/null || true)
         opt_link=$(cat "$BASE_DIR/node-opt.txt" 2>/dev/null || true)
@@ -1984,8 +1951,9 @@ page_deploy(){
 
 page_uninstall(){
     local ans
-    echo
-    printf '  确认卸载 EasyNode 并清理所有服务与配置？[y/N]: '
+    page_title '卸载清理' "$RED"
+    printf '  %s将移除所有节点服务和配置。%s\n\n' "$RED" "$RESET"
+    printf '  %s❯%s 确认卸载？[y/N]  ' "$RED" "$RESET"
     read -r ans || exit 0
     case "$ans" in
         y|Y|yes|YES)
@@ -2001,7 +1969,7 @@ page_uninstall(){
 DEF_CHOICE=1
 while true; do
     render_main_panel
-    printf '❯ 请输入编号 [默认: %s]: ' "$DEF_CHOICE"
+    menu_prompt "$DEF_CHOICE" 退出
     read -r choice || exit 0
     choice=${choice:-$DEF_CHOICE}
     case "$choice" in
