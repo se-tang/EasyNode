@@ -80,21 +80,21 @@ grep -q "new-dom.trycloudflare.com" "$BASE_DIR/node.txt"
 echo "PASS: Issue 1 (watchdog log rotation does not pin old domain)"
 
 # ------------------------------------------------------------------
-# Issue 2: global lock prevents concurrent state mutations
+# Issue 2 & R-2: global lock prevents concurrent state mutations & rejects EASYNODE_LOCKED spoofing
 # ------------------------------------------------------------------
 printf 'https://locked-new.trycloudflare.com\n' > "$BASE_DIR/cloudflared.log"
 (
-    exec 8>>"$BASE_DIR/.lock"
+    exec 8>>"$LOCK_FILE"
     flock -x 8
-    "$BIN_DIR/watchdog"
-    "$BIN_DIR/opt-node" >/dev/null 2>&1 || true
-    # Because lock was held, watchdog must have exited without changing tunnel.domain
+    # Even if caller spoofs EASYNODE_LOCKED=1 without holding FD 9 on LOCK_FILE, it must still block/exit!
+    EASYNODE_LOCKED=1 "$BIN_DIR/watchdog"
+    EASYNODE_LOCKED=1 "$BIN_DIR/opt-node" >/dev/null 2>&1 || true
     [[ $(<"$BASE_DIR/tunnel.domain") == "new-dom.trycloudflare.com" ]]
 )
 # Once lock released, watchdog updates normally
 "$BIN_DIR/watchdog"
 [[ $(<"$BASE_DIR/tunnel.domain") == "locked-new.trycloudflare.com" ]]
-echo "PASS: Issue 2 (global lock excludes concurrent daemons)"
+echo "PASS: Issue 2 & R-2 (global lock excludes concurrent daemons & rejects env spoofing)"
 
 # ------------------------------------------------------------------
 # Issue 3 & Issue 9: health xray gating, backoff, and consistent --resolve recheck
@@ -427,5 +427,206 @@ echo "PASS: Issue 12 (OpenRC GOMEMLIMIT and no-swap memory tier tightening)"
 grep -q 'tests/ownership.sh' .github/workflows/panel.yml
 grep -q 'tests/logic.sh' .github/workflows/panel.yml
 echo "PASS: Issue 10 & 14 (uninstaller in release bundle, page_deploy tamper rejection, CI coverage)"
+
+# ------------------------------------------------------------------
+# R-1: unsigned self-update rejects top-level tamper & NEVER executes downloaded code
+# ------------------------------------------------------------------
+(
+    prepare_owner
+    install_panel >/dev/null
+    mkdir -p "$root/r1-repo" "$root/r1-pub"
+    cp -r easynode.sh scripts "$root/r1-repo/"
+    sed -i "s|^PANEL_KEY=.*|PANEL_KEY=''|" "$root/r1-repo/easynode.sh"
+    commit=2222222222222222222222222222222222222222
+    bash "$root/r1-repo/scripts/release.sh" "$root/r1-pub" 20 "$commit" "r1" <<< ''
+    # Inject top-level payload OUTSIDE ea heredoc
+    pwn="$root/r1-pwned"
+    sed -i "2i touch '$pwn'" "$root/r1-repo/easynode.sh"
+    cp "$root/r1-repo/easynode.sh" "$root/r1-pub/easynode.sh"
+
+    source <(sed '/^DEF_CHOICE=1$/,$d' "$root/usr/local/bin/ea")
+    PANEL_KEY=''
+    PU_ID="$INSTALL_ID"
+    PU_DIR="$BASE_DIR/.panel-$INSTALL_ID"
+    mkdir -m 700 "$PU_DIR"
+    cp "$root/r1-pub/version" "$PU_DIR/stable"
+    PU_ACTIVE=1
+    pu_verify "$PU_DIR/stable"
+    PU_AVAILABLE=1
+    curl(){
+        local out="" url=${!#}
+        while (( $# )); do
+            if [[ $1 == -o ]]; then out=$2; break; fi
+            shift
+        done
+        cp "$root/r1-pub/${url##*/}" "$out"
+    }
+    rc=0
+    pu_apply manual >/dev/null 2>&1 || rc=$?
+    [[ $rc == 5 ]]
+    [[ ! -e $pwn ]]
+    # Even direct pu_build_uninstaller on tampered script must NEVER execute top-level code
+    pu_build_uninstaller "$root/r1-pub/easynode.sh" "$root/r1-uninst"
+    [[ ! -e $pwn ]]
+    bash -n "$root/r1-uninst"
+
+    # R-1 signed tarball symlink rejection
+    openssl genrsa -out "$root/r1.pem" 2048 2>/dev/null
+    pub=$(openssl pkey -in "$root/r1.pem" -pubout | openssl base64 -A)
+    PANEL_KEY="$pub"
+    mkdir -p "$root/r1-badtar"
+    cp "$root/usr/local/bin/ea" "$root/r1-badtar/ea"
+    ln -s /etc/passwd "$root/r1-badtar/uninstall"
+    tar -czf "$root/r1-pub/$commit.tar.gz" -C "$root/r1-badtar" ea uninstall
+    bhash=$(sha256sum < "$root/r1-pub/$commit.tar.gz" | awk '{print $1}')
+    shash=$(sha256sum < "$root/r1-badtar/ea" | awk '{print $1}')
+    printf '%s stable %s %s %s %s %s\n%s\n' "$PU_PROJECT" "$PANEL_VERSION" 21 "$commit" "$bhash" "$shash" "bad" > "$root/r1-hdr"
+    openssl dgst -sha256 -sign "$root/r1.pem" -out "$root/r1-sig" "$root/r1-hdr"
+    { cat "$root/r1-hdr"; openssl base64 -A -in "$root/r1-sig"; printf '\n'; } > "$PU_DIR/stable"
+    pu_verify "$PU_DIR/stable"
+    PU_AVAILABLE=1
+    if pu_apply manual >/dev/null 2>&1; then exit 1; fi
+
+    "$BIN_DIR/uninstall" >/dev/null 2>&1
+)
+echo "PASS: R-1 (pure-text uninstaller, top-level tamper rejected, symlink tarball rejected)"
+
+# ------------------------------------------------------------------
+# R-3, R-4, R-5: binary pending commit, same-domain adoption, binary change forces restart
+# ------------------------------------------------------------------
+(
+    prepare_owner
+    INIT=openrc
+    write_managed "$BASE_DIR/info" 600 <<< $'UUID=11111111-2222-3333-4444-555555555555\nPORT=12345\nWS_PATH=abcd1234'
+    write_managed "$BASE_DIR/config.json" 600 <<< '{}'
+    # R-3: commit_managed on binary creates valid receipt
+    printf '#!/bin/sh\necho cloudflared version 1.0\n' > "$BIN_DIR/cloudflared.part"
+    commit_managed "$BIN_DIR/cloudflared.part" "$BIN_DIR/cloudflared" 700
+    check_managed "$BIN_DIR/cloudflared"
+    [[ ! -e $BASE_DIR/.sha-cloudflared.pending ]]
+
+    # R-5: CF_BIN_CHANGED=1 forces restart even when unit unchanged & domain healthy
+    : > "$OPS_LOG"
+    echo "ok" > "$CURL_MODE_FILE"
+    printf 'same-dom.trycloudflare.com\n' > "$BASE_DIR/tunnel.domain"
+    CF_BIN_CHANGED=0 create_cloudflared_service
+    # First creation always restarts
+    grep -q "easynode-cloudflared restart" "$OPS_LOG"
+    # Second call with CF_BIN_CHANGED=0 reuses
+    : > "$OPS_LOG"
+    CF_BIN_CHANGED=0 create_cloudflared_service
+    [[ $CF_REUSED == 1 ]]
+    ! grep -q "easynode-cloudflared restart" "$OPS_LOG"
+    # Third call with CF_BIN_CHANGED=1 must restart!
+    : > "$OPS_LOG"
+    CF_BIN_CHANGED=1 create_cloudflared_service
+    [[ $CF_REUSED == 0 ]]
+    grep -q "easynode-cloudflared restart" "$OPS_LOG"
+
+    # R-4: same domain after restart is adopted when log is scoped
+    printf 'https://same-dom.trycloudflare.com\n' > "$BASE_DIR/cloudflared.log"
+    CF_OLD_DOM="same-dom.trycloudflare.com"
+    CF_REUSED=0
+    get_tunnel_domain
+    [[ $DOMAIN == "same-dom.trycloudflare.com" ]]
+
+    install_panel >/dev/null
+    "$BIN_DIR/uninstall" >/dev/null 2>&1
+)
+echo "PASS: R-3, R-4, R-5 (binary pending commit, same-domain adoption, binary change forces restart)"
+
+# ------------------------------------------------------------------
+# R-7: Xray backoff & clock-rollback-safe backoff
+# ------------------------------------------------------------------
+(
+    prepare_owner
+    INIT=openrc
+    write_managed "$BASE_DIR/info" 600 <<< $'UUID=11111111-2222-3333-4444-555555555555\nPORT=12345\nWS_PATH=abcd1234'
+    install_health_guard >/dev/null
+    install_panel >/dev/null
+    echo "xray_down" > "$CURL_MODE_FILE"
+    : > "$OPS_LOG"
+    rm -f "$BASE_DIR/health.state"
+    "$BIN_DIR/health" >/dev/null 2>&1 && exit 1 || true
+    [[ $(grep -c "easynode-xray restart" "$OPS_LOG") == 1 ]]
+    # Immediate second run must back off Xray too!
+    "$BIN_DIR/health" >/dev/null 2>&1 && exit 1 || true
+    [[ $(grep -c "easynode-xray restart" "$OPS_LOG") == 1 ]]
+    grep -q '"action": "backoff-xray"' "$BASE_DIR/health.json"
+
+    # Clock rollback (timestamp in future) must STILL back off cloudflared
+    echo "tunnel_down" > "$CURL_MODE_FILE"
+    printf 'https://some.trycloudflare.com\n' > "$BASE_DIR/cloudflared.log"
+    future_ts=$(( $(date +%s) + 3600 ))
+    printf 'xray_fail_count=0\nxray_last_restart=0\ncf_fail_count=2\ncf_last_restart=%s\n' "$future_ts" > "$BASE_DIR/health.state"
+    : > "$OPS_LOG"
+    "$BIN_DIR/health" >/dev/null 2>&1 && exit 1 || true
+    ! grep -q "easynode-cloudflared restart" "$OPS_LOG"
+    grep -q '"action": "backoff"' "$BASE_DIR/health.json"
+
+    "$BIN_DIR/uninstall" >/dev/null 2>&1
+)
+echo "PASS: R-7 (Xray backoff and clock-rollback protection)"
+
+# ------------------------------------------------------------------
+# R-8: strict IPv6 validation & auto-repair invalid saved opt-domain
+# ------------------------------------------------------------------
+(
+    prepare_owner
+    INIT=openrc
+    write_managed "$BASE_DIR/info" 600 <<< $'UUID=11111111-2222-3333-4444-555555555555\nPORT=12345\nWS_PATH=abcd1234'
+    printf 'dom.trycloudflare.com\n' > "$BASE_DIR/tunnel.domain"
+    install_opt_node >/dev/null
+    install_panel >/dev/null
+    printf 'cf.090227.xyz\n' > "$BASE_DIR/opt-domain"
+    for bad6 in '1:2:3' ':1:2' '1:2:' '1:2:3:4:5:6:7:8:9' '1::2::3' '1:::2' 'gggg::1'; do
+        if "$BIN_DIR/opt-node" "$bad6" >/dev/null 2>&1; then
+            echo "FAIL: opt-node accepted invalid IPv6: $bad6" >&2
+            exit 1
+        fi
+    done
+    for good6 in '2606:4700::1' '[2606:4700::1]' '2001:db8:0:0:0:0:2:1' '::ffff:1.2.3.4' '::1'; do
+        out=$("$BIN_DIR/opt-node" "$good6")
+        [[ $out == vless://* ]]
+    done
+    # Auto-repair corrupted opt-domain on timer refresh
+    printf 'bad@host\n' > "$BASE_DIR/opt-domain"
+    "$BIN_DIR/opt-node" >/dev/null
+    [[ $(<"$BASE_DIR/opt-domain") == "cf.090227.xyz" ]]
+    "$BIN_DIR/uninstall" >/dev/null 2>&1
+)
+echo "PASS: R-8 (strict IPv6 validation and auto-repair of invalid opt-domain)"
+
+# ------------------------------------------------------------------
+# R-6, R-9, R-12: checked_epoch portability, page_deploy rc=2 warning, CI read-only test job
+# ------------------------------------------------------------------
+(
+    prepare_owner
+    INIT=openrc
+    write_managed "$BASE_DIR/info" 600 <<< $'UUID=11111111-2222-3333-4444-555555555555\nPORT=12345\nWS_PATH=abcd1234'
+    printf 'dom.trycloudflare.com\n' > "$BASE_DIR/tunnel.domain"
+    install_panel >/dev/null
+    source <(sed '/^DEF_CHOICE=1$/,$d' "$root/usr/local/bin/ea")
+    # R-12: checked_epoch works even when `checked` string is unparseable (simulating Alpine busybox)
+    old_ep=$(( $(date +%s) - 600 ))
+    cat > "$BASE_DIR/health.json" <<EOF
+{
+  "checked": "unparseable-busybox-date",
+  "checked_epoch": $old_ep,
+  "status": "ok",
+  "domain": "dom.trycloudflare.com",
+  "cloudflared_restarts": 0
+}
+EOF
+    panel_out=$(COLUMNS=80 NO_COLOR=1 TERM=dumb render_main_panel)
+    [[ $panel_out == *'体检过期'* ]]
+    logs_out=$(COLUMNS=80 NO_COLOR=1 TERM=dumb page_logs <<< '')
+    [[ $logs_out == *'体检过期'* ]]
+
+    "$BIN_DIR/uninstall" >/dev/null 2>&1
+)
+grep -q 'contents: read' .github/workflows/panel.yml
+grep -q 'needs: test' .github/workflows/panel.yml
+echo "PASS: R-6, R-9, R-12 (checked_epoch portability, log page consistency, CI permissions split)"
 
 echo "ALL LOGIC REGRESSION TESTS PASSED"

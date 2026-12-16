@@ -54,8 +54,11 @@ BASE_DIR="/etc/easynode"
 INSTALL_LOG="$BASE_DIR/install.log"
 BIN_DIR=/usr/local/lib/easynode
 OWNER="$BASE_DIR/.install-id"
+LOCK_FILE="/run/easynode.lock"
 VERIFY_OK=0
 DID_HEAVY_IO=0
+XRAY_BIN_CHANGED=0
+CF_BIN_CHANGED=0
 
 # SSH 断开保护：忽略挂断信号（SIGHUP），防止 SSH 断线导致脚本中断
 trap '' HUP
@@ -257,28 +260,64 @@ detect_init(){
 }
 
 acquire_global_lock(){
-    local mode="${1:-wait}" timeout="${2:-30}" lockfile="$BASE_DIR/.lock"
-    [ "${EASYNODE_LOCKED:-0}" = "1" ] && return 0
-    [ -d "$BASE_DIR" ] || return 0
+    local mode="${1:-wait}" timeout="${2:-180}" lf="${LOCK_FILE:-/run/easynode.lock}"
+    local ldir
+    ldir=$(dirname "$lf")
+    if [ ! -d "$ldir" ] || [ ! -w "$ldir" ]; then
+        [ -d "$BASE_DIR" ] && lf="$BASE_DIR/.lock" || return 0
+    fi
+    # 校验 FD 9 是否真实指向锁文件，防止外部伪造环境变量绕过互斥
+    if [ -e /proc/$$/fd/9 ] && [ -e "$lf" ] && [ /proc/$$/fd/9 -ef "$lf" ]; then
+        return 0
+    fi
     if command -v flock >/dev/null 2>&1; then
-        exec 9>>"$lockfile"
-        chmod 600 "$lockfile" 2>/dev/null || true
+        exec 9>>"$lf"
+        chmod 600 "$lf" 2>/dev/null || true
         if [ "$mode" = "nowait" ]; then
-            flock -n 9 || return 1
+            flock -n 9 || { exec 9>&- 2>/dev/null || true; return 1; }
         else
-            flock -w "$timeout" 9 || {
-                echo -e "${RED}另一个 EasyNode 操作正在进行，等待锁超时${RESET}" >&2
-                return 1
-            }
+            if ! flock -n 9; then
+                echo -e "  ${YELLOW}等待另一个 EasyNode 操作完成（最多 ${timeout}s）...${RESET}" >&2
+                flock -w "$timeout" 9 || {
+                    exec 9>&- 2>/dev/null || true
+                    echo -e "${RED}另一个 EasyNode 操作正在进行，等待锁超时${RESET}" >&2
+                    return 1
+                }
+            fi
         fi
-        export EASYNODE_LOCKED=1
+    else
+        # 无 flock 时的目录原子锁兜底（带过期 PID 清理）
+        local dlock="${lf}.d" waited=0 holder=""
+        while ! mkdir "$dlock" 2>/dev/null; do
+            if [ -f "$dlock/pid" ]; then
+                holder=$(cat "$dlock/pid" 2>/dev/null || true)
+                if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+                    rm -f "$dlock/pid" 2>/dev/null || true
+                    rmdir "$dlock" 2>/dev/null || true
+                    continue
+                fi
+            fi
+            if [ "$mode" = "nowait" ] || [ "$waited" -ge "$timeout" ]; then
+                [ "$mode" = "wait" ] && echo -e "${RED}另一个 EasyNode 操作正在进行，等待锁超时${RESET}" >&2
+                return 1
+            fi
+            sleep 1
+            waited=$((waited + 1))
+        done
+        printf '%s\n' "$$" > "$dlock/pid" 2>/dev/null || true
+        EASYNODE_DIR_LOCK="$dlock"
     fi
 }
 
 release_global_lock(){
-    if [ "${EASYNODE_LOCKED:-0}" = "1" ]; then
+    local lf="${LOCK_FILE:-/run/easynode.lock}"
+    if [ -e /proc/$$/fd/9 ]; then
         exec 9>&- 2>/dev/null || true
-        unset EASYNODE_LOCKED
+    fi
+    if [ -n "${EASYNODE_DIR_LOCK:-}" ] && [ -d "$EASYNODE_DIR_LOCK" ]; then
+        rm -f "$EASYNODE_DIR_LOCK/pid" 2>/dev/null || true
+        rmdir "$EASYNODE_DIR_LOCK" 2>/dev/null || true
+        unset EASYNODE_DIR_LOCK
     fi
 }
 
@@ -366,31 +405,47 @@ record_managed(){
     mv -f "$tmp" "$record"
 }
 
+commit_managed(){
+    local src_tmp=$1 file=$2 mode=$3
+    local record="$BASE_DIR/.sha-${file##*/}" pending="$BASE_DIR/.sha-${file##*/}.pending" ptmp digest dir
+    dir=$(dirname "$file")
+    if ! chmod "$mode" "$src_tmp"; then
+        rm -f "$src_tmp"
+        return 1
+    fi
+    digest=$(sha256sum "$src_tmp" | awk '{print $1}')
+    ptmp=$(mktemp "${pending}.XXXXXX")
+    if ! printf '%s %s  %s\n' "$INSTALL_ID" "$digest" "$file" > "$ptmp"; then
+        rm -f "$src_tmp" "$ptmp"
+        return 1
+    fi
+    chmod 600 "$ptmp" 2>/dev/null || true
+    sync "$src_tmp" "$ptmp" 2>/dev/null || true
+    if ! mv -f "$ptmp" "$pending"; then
+        rm -f "$src_tmp" "$ptmp"
+        return 1
+    fi
+    sync "$BASE_DIR" 2>/dev/null || true
+    if ! mv -f "$src_tmp" "$file"; then
+        rm -f "$src_tmp" "$pending"
+        return 1
+    fi
+    sync "$dir" 2>/dev/null || true
+    mv -f "$pending" "$record"
+    sync "$BASE_DIR" 2>/dev/null || true
+}
+
 write_managed(){
-    local file=$1 mode=$2 record="$BASE_DIR/.sha-${1##*/}" pending="$BASE_DIR/.sha-${1##*/}.pending" tmp ptmp digest
+    local file=$1 mode=$2 tmp
     check_managed "$file"
     tmp=$(mktemp "${file}.XXXXXX")
-    if ! cat > "$tmp" || ! chmod "$mode" "$tmp"; then
+    if ! cat > "$tmp"; then
         rm -f "$tmp"
         exit 1
     fi
-    digest=$(sha256sum "$tmp" | awk '{print $1}')
-    ptmp=$(mktemp "${pending}.XXXXXX")
-    if ! printf '%s %s  %s\n' "$INSTALL_ID" "$digest" "$file" > "$ptmp"; then
-        rm -f "$tmp" "$ptmp"
+    if ! commit_managed "$tmp" "$file" "$mode"; then
         exit 1
     fi
-    chmod 600 "$ptmp" 2>/dev/null || true
-    sync "$tmp" "$ptmp" 2>/dev/null || true
-    if ! mv -f "$ptmp" "$pending"; then
-        rm -f "$tmp" "$ptmp"
-        exit 1
-    fi
-    if ! mv -f "$tmp" "$file"; then
-        rm -f "$tmp" "$pending"
-        exit 1
-    fi
-    mv -f "$pending" "$record"
 }
 
 # 先检查所有服务，再变更其中任何一个。目录中已有同名外部服务时拒绝接管。
@@ -463,6 +518,11 @@ if [ "$MEM_TOTAL" -le 512 ] && [ "$SWAP_TOTAL" -lt 256 ]; then
             ownership_error "$SWAP_FILE"
         fi
         if [[ -r /proc/swaps ]] && awk -v p="$SWAP_FILE" '$1==p {active=1} END {exit !active}' /proc/swaps; then
+            local act_size
+            act_size=$(stat -c '%s' "$SWAP_FILE" 2>/dev/null || echo 0)
+            if [ "${act_size:-0}" -lt 67108864 ]; then
+                echo -e "  ${YELLOW}⚠️ 已启用的专用 swap 容量偏小（$((act_size / 1048576))MB），建议检查磁盘空间${RESET}"
+            fi
             if [ -f /etc/fstab ] && ! grep -Fxq "$SWAP_ENTRY" /etc/fstab; then
                 printf '%s\n' "$SWAP_ENTRY" >> /etc/fstab
             fi
@@ -484,9 +544,9 @@ if [ "$MEM_TOTAL" -le 512 ] && [ "$SWAP_TOTAL" -lt 256 ]; then
     fi
 
     if [ "$need_create" -eq 1 ]; then
-        FREE_DISK=$(df -Pm "$BASE_DIR" 2>/dev/null | awk 'NR==2 {print $4}')
+        FREE_DISK=$(df -Pm "$BASE_DIR" 2>/dev/null | awk 'NR==2 {print $4}' || true)
         if [ -z "$FREE_DISK" ]; then
-            FREE_DISK=$(df -Pk "$BASE_DIR" 2>/dev/null | awk 'NR==2 {printf "%.0f", $4/1024}')
+            FREE_DISK=$(df -Pk "$BASE_DIR" 2>/dev/null | awk 'NR==2 {printf "%.0f", $4/1024}' || true)
         fi
         [ -z "$FREE_DISK" ] && FREE_DISK=1024
 
@@ -564,6 +624,10 @@ local NEED="" OPT_NEED=""
 command -v curl >/dev/null 2>&1 || NEED="$NEED curl"
 [ -f /etc/ssl/certs/ca-certificates.crt ] || NEED="$NEED ca-certificates"
 has_zip_tool || NEED="$NEED unzip"
+if ! command -v flock >/dev/null 2>&1; then
+    [ "$PKG" = "apt" ] && NEED="$NEED util-linux"
+    [ "$PKG" = "apk" ] && NEED="$NEED util-linux-misc"
+fi
 
 # 实时计算总可用内存（物理内存 + 已启用 Swap，MB）
 local total_vm=512
@@ -642,6 +706,7 @@ chmod 700 "$BASE_DIR"
 
 install_xray(){
 echo "[2/6] 安装 Xray"
+XRAY_BIN_CHANGED=0
 
 check_managed "$BIN_DIR/xray"
 if [ -f "$BIN_DIR/xray" ]; then
@@ -654,26 +719,36 @@ if [ -f "$BIN_DIR/xray" ]; then
     rm -f "$BIN_DIR/xray"
 fi
 
-local TMP="$BIN_DIR/xray.zip" part="$BIN_DIR/xray.part"
+local TMP="$BIN_DIR/xray.zip" part="$BIN_DIR/xray.part" dgst="$BIN_DIR/xray.zip.dgst"
+local base_url="https://github.com/XTLS/Xray-core/releases/latest/download"
+if [ -n "${EASYNODE_XRAY_VERSION:-}" ]; then
+    base_url="https://github.com/XTLS/Xray-core/releases/download/${EASYNODE_XRAY_VERSION}"
+fi
 
 case $ARCH_NAME in
 amd64)
-    URL="https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip"
+    URL="${base_url}/Xray-linux-64.zip"
     ;;
 arm64)
-    URL="https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-arm64-v8a.zip"
+    URL="${base_url}/Xray-linux-arm64-v8a.zip"
     ;;
 esac
 
 echo "  下载 Xray..."
 DID_HEAVY_IO=1
 curl -fsSL --proto '=https' --retry 5 --connect-timeout 15 --max-time 120 "$URL" -o "$TMP"
-if [ -n "${EASYNODE_XRAY_SHA256:-}" ]; then
-    local got_sha
+local want_sha="${EASYNODE_XRAY_SHA256:-}" got_sha
+if [ -z "$want_sha" ]; then
+    if curl -fsSL --proto '=https' --retry 3 --connect-timeout 10 --max-time 30 "${URL}.dgst" -o "$dgst" 2>/dev/null; then
+        want_sha=$(awk '/^SHA256=/ {print $2; exit}' "$dgst" 2>/dev/null || true)
+        rm -f "$dgst"
+    fi
+fi
+if [ -n "$want_sha" ]; then
     got_sha=$(sha256sum "$TMP" | awk '{print $1}')
-    if [ "$got_sha" != "$EASYNODE_XRAY_SHA256" ]; then
-        echo -e "${RED}Xray 校验和不匹配（期望 ${EASYNODE_XRAY_SHA256}，实际 ${got_sha}）${RESET}"
-        rm -f "$TMP"
+    if [ "$got_sha" != "$want_sha" ]; then
+        echo -e "${RED}Xray 校验和不匹配（期望 ${want_sha}，实际 ${got_sha}）${RESET}"
+        rm -f "$TMP" "$dgst"
         exit 1
     fi
 fi
@@ -719,8 +794,8 @@ if [ ! -s "$part" ] || ! "$part" version >/dev/null 2>&1; then
     exit 1
 fi
 
-mv -f "$part" "$BIN_DIR/xray"
-record_managed "$BIN_DIR/xray"
+commit_managed "$part" "$BIN_DIR/xray" 700 || exit 1
+XRAY_BIN_CHANGED=1
 XRAY_VER=$("$BIN_DIR/xray" version | awk 'NR==1 {print $2}')
 echo -e "  ${GREEN}✓ Xray ${XRAY_VER} 安装完成${RESET}"
 }
@@ -864,7 +939,7 @@ depend() {
 EOF
     new_sha=$(sha256sum "$unit_file" | awk '{print $1}')
     rc-update add easynode-xray default >/dev/null 2>&1
-    if [ -n "$old_sha" ] && [ "$old_sha" = "$new_sha" ] && [ "${XRAY_CFG_CHANGED:-1}" -eq 0 ] && rc-service easynode-xray status >/dev/null 2>&1; then
+    if [ -n "$old_sha" ] && [ "$old_sha" = "$new_sha" ] && [ "${XRAY_CFG_CHANGED:-1}" -eq 0 ] && [ "${XRAY_BIN_CHANGED:-0}" -eq 0 ] && rc-service easynode-xray status >/dev/null 2>&1; then
         local lc
         lc=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${PORT}/" 2>/dev/null || true)
         [ "$lc" = "404" ] && need_restart=0
@@ -906,7 +981,7 @@ EOF
     new_sha=$(sha256sum "$unit_file" | awk '{print $1}')
     systemctl daemon-reload
     systemctl enable easynode-xray.service >/dev/null 2>&1
-    if [ -n "$old_sha" ] && [ "$old_sha" = "$new_sha" ] && [ "${XRAY_CFG_CHANGED:-1}" -eq 0 ] && systemctl is-active --quiet easynode-xray.service 2>/dev/null; then
+    if [ -n "$old_sha" ] && [ "$old_sha" = "$new_sha" ] && [ "${XRAY_CFG_CHANGED:-1}" -eq 0 ] && [ "${XRAY_BIN_CHANGED:-0}" -eq 0 ] && systemctl is-active --quiet easynode-xray.service 2>/dev/null; then
         local lc
         lc=$(curl -s -o /dev/null -w '%{http_code}' --max-time 2 "http://127.0.0.1:${PORT}/" 2>/dev/null || true)
         [ "$lc" = "404" ] && need_restart=0
@@ -930,6 +1005,7 @@ fi
 
 install_cloudflared(){
 echo "[4/6] 安装并启动 Cloudflare Tunnel"
+CF_BIN_CHANGED=0
 
 check_managed "$BIN_DIR/cloudflared"
 if [ -f "$BIN_DIR/cloudflared" ]; then
@@ -942,12 +1018,17 @@ if [ -f "$BIN_DIR/cloudflared" ]; then
     rm -f "$BIN_DIR/cloudflared"
 fi
 
+local base_url="https://github.com/cloudflare/cloudflared/releases/latest/download"
+if [ -n "${EASYNODE_CF_VERSION:-}" ]; then
+    base_url="https://github.com/cloudflare/cloudflared/releases/download/${EASYNODE_CF_VERSION}"
+fi
+
 case $ARCH_NAME in
 amd64)
-    URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+    URL="${base_url}/cloudflared-linux-amd64"
     ;;
 arm64)
-    URL="https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-arm64"
+    URL="${base_url}/cloudflared-linux-arm64"
     ;;
 esac
 
@@ -971,8 +1052,8 @@ if ! "$BIN_DIR/cloudflared.part" --version >/dev/null 2>&1; then
     exit 1
 fi
 
-mv -f "$BIN_DIR/cloudflared.part" "$BIN_DIR/cloudflared"
-record_managed "$BIN_DIR/cloudflared"
+commit_managed "$BIN_DIR/cloudflared.part" "$BIN_DIR/cloudflared" 700 || exit 1
+CF_BIN_CHANGED=1
 CF_VER=$("$BIN_DIR/cloudflared" --version 2>&1 | awk '{print $3}')
 echo -e "  ${GREEN}✓ cloudflared ${CF_VER} 安装完成${RESET}"
 }
@@ -1031,7 +1112,7 @@ depend() {
 EOF
     new_sha=$(sha256sum "$unit_file" | awk '{print $1}')
     rc-update add easynode-cloudflared default >/dev/null 2>&1
-    if [ -n "$old_sha" ] && [ "$old_sha" = "$new_sha" ] && [ -n "$existing_dom" ] && rc-service easynode-cloudflared status >/dev/null 2>&1 && probe_tunnel_domain "$existing_dom"; then
+    if [ -n "$old_sha" ] && [ "$old_sha" = "$new_sha" ] && [ "${CF_BIN_CHANGED:-0}" -eq 0 ] && [ -n "$existing_dom" ] && rc-service easynode-cloudflared status >/dev/null 2>&1 && probe_tunnel_domain "$existing_dom"; then
         CF_REUSED=1
         DOMAIN="$existing_dom"
         return 0
@@ -1077,7 +1158,7 @@ EOF
     new_sha=$(sha256sum "$unit_file" | awk '{print $1}')
     systemctl daemon-reload
     systemctl enable easynode-cloudflared.service >/dev/null 2>&1
-    if [ -n "$old_sha" ] && [ "$old_sha" = "$new_sha" ] && [ -n "$existing_dom" ] && systemctl is-active --quiet easynode-cloudflared.service 2>/dev/null && probe_tunnel_domain "$existing_dom"; then
+    if [ -n "$old_sha" ] && [ "$old_sha" = "$new_sha" ] && [ "${CF_BIN_CHANGED:-0}" -eq 0 ] && [ -n "$existing_dom" ] && systemctl is-active --quiet easynode-cloudflared.service 2>/dev/null && probe_tunnel_domain "$existing_dom"; then
         CF_REUSED=1
         DOMAIN="$existing_dom"
         return 0
@@ -1105,17 +1186,21 @@ if [ "${CF_REUSED:-0}" -eq 1 ] && [ -n "${DOMAIN:-}" ]; then
 fi
 
 unset DOMAIN
-local cand=""
+local cand="" scoped=0
 
 for i in $(seq 1 30)
 do
 cand=""
+scoped=0
 if [ "$INIT" = "openrc" ]; then
+    scoped=1
     cand=$(grep -oE "https://[-a-zA-Z0-9]+\.trycloudflare\.com" /etc/easynode/cloudflared.log 2>/dev/null | tail -n1 || true)
 else
     if [ -n "${CF_INVOCATION:-}" ]; then
+        scoped=1
         cand=$(journalctl _SYSTEMD_INVOCATION_ID="$CF_INVOCATION" --no-pager -l 2>/dev/null | grep -oE "https://[-a-zA-Z0-9]+\.trycloudflare\.com" | tail -n1 || true)
     elif [ -n "${CF_CURSOR:-}" ]; then
+        scoped=1
         cand=$(journalctl -u easynode-cloudflared --after-cursor="$CF_CURSOR" --no-pager -l 2>/dev/null | grep -oE "https://[-a-zA-Z0-9]+\.trycloudflare\.com" | tail -n1 || true)
     else
         cand=$(journalctl -u easynode-cloudflared --since "${CF_RESTART_AT:-5 minutes ago}" -n 200 --no-pager -l 2>/dev/null | grep -oE "https://[-a-zA-Z0-9]+\.trycloudflare\.com" | tail -n1 || true)
@@ -1123,9 +1208,11 @@ else
 fi
 
 cand=${cand#https://}
-if [ -n "$cand" ] && { [ -z "${CF_OLD_DOM:-}" ] || [ "$cand" != "$CF_OLD_DOM" ]; }; then
-    DOMAIN="$cand"
-    break
+if [ -n "$cand" ]; then
+    if [ -z "${CF_OLD_DOM:-}" ] || [ "$cand" != "$CF_OLD_DOM" ] || [ "$scoped" -eq 1 ] || probe_tunnel_domain "$cand"; then
+        DOMAIN="$cand"
+        break
+    fi
 fi
 
 sleep 1
@@ -1201,6 +1288,7 @@ if [ "$VERIFY_OK" -eq 1 ]; then
     cat > "$tmp" 2>/dev/null <<JSONEOF
 {
   "checked": "$(date '+%Y-%m-%d %H:%M:%S%z')",
+  "checked_epoch": $(date +%s),
   "status": "ok",
   "domain": "$DOMAIN",
   "xray_local_ok": 1,
@@ -1241,17 +1329,35 @@ NODE_FILE="$BASE_DIR/node.txt"
 META_FILE="$BASE_DIR/tunnel.meta"
 DOMAIN_FILE="$BASE_DIR/tunnel.domain"
 CF_LOG="/etc/easynode/cloudflared.log"
-LOCK_FILE="$BASE_DIR/.lock"
+LOCK_FILE="/run/easynode.lock"
 
 # 未部署或已卸载 → 静默退出
 [ -f "$INFO_FILE" ] || exit 0
 
-# 全局互斥锁：与 health / opt-node / 面板重启 / 部署 / 卸载互斥
-if [ "${EASYNODE_LOCKED:-0}" != "1" ] && command -v flock >/dev/null 2>&1; then
-    exec 9>>"$LOCK_FILE"
-    chmod 600 "$LOCK_FILE" 2>/dev/null || true
-    flock -n 9 || exit 0
-    export EASYNODE_LOCKED=1
+# 全局互斥锁：校验 FD 9 是否真实指向锁文件，不可由外部环境变量伪造
+if [ ! -w "$(dirname "$LOCK_FILE")" ]; then
+    LOCK_FILE="$BASE_DIR/.lock"
+fi
+if ! { [ -e /proc/$$/fd/9 ] && [ -e "$LOCK_FILE" ] && [ /proc/$$/fd/9 -ef "$LOCK_FILE" ]; }; then
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>>"$LOCK_FILE"
+        chmod 600 "$LOCK_FILE" 2>/dev/null || true
+        flock -n 9 || exit 0
+    else
+        DLOCK="${LOCK_FILE}.d"
+        if ! mkdir "$DLOCK" 2>/dev/null; then
+            holder=$(cat "$DLOCK/pid" 2>/dev/null || true)
+            if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+                rm -f "$DLOCK/pid" 2>/dev/null || true
+                rmdir "$DLOCK" 2>/dev/null || true
+                mkdir "$DLOCK" 2>/dev/null || exit 0
+            else
+                exit 0
+            fi
+        fi
+        printf '%s\n' "$$" > "$DLOCK/pid" 2>/dev/null || true
+        trap 'rm -f "$DLOCK/pid" 2>/dev/null || true; rmdir "$DLOCK" 2>/dev/null || true' EXIT
+    fi
 fi
 
 # 若权威域名文件缺失，先用 node.txt 兜底初始化（绝不向日志伪造域名行）
@@ -1434,15 +1540,33 @@ INFO=$BASE/info
 STATUS=$BASE/health.json
 STATE=$BASE/health.state
 DOMAIN_FILE=$BASE/tunnel.domain
-LOCK_FILE=$BASE/.lock
+LOCK_FILE=/run/easynode.lock
 [ -f "$INFO" ] || exit 0          # 未部署 → 静默退出
 
-# 全局互斥锁：拿不到锁说明部署/卸载/重启或其他守护正在运行，直接退出
-if [ "${EASYNODE_LOCKED:-0}" != "1" ] && command -v flock >/dev/null 2>&1; then
-    exec 9>>"$LOCK_FILE"
-    chmod 600 "$LOCK_FILE" 2>/dev/null || true
-    flock -n 9 || exit 0
-    export EASYNODE_LOCKED=1
+# 全局互斥锁：校验 FD 9 是否真实指向锁文件，不可由外部环境变量伪造
+if [ ! -w "$(dirname "$LOCK_FILE")" ]; then
+    LOCK_FILE="$BASE/.lock"
+fi
+if ! { [ -e /proc/$$/fd/9 ] && [ -e "$LOCK_FILE" ] && [ /proc/$$/fd/9 -ef "$LOCK_FILE" ]; }; then
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>>"$LOCK_FILE"
+        chmod 600 "$LOCK_FILE" 2>/dev/null || true
+        flock -n 9 || exit 0
+    else
+        DLOCK="${LOCK_FILE}.d"
+        if ! mkdir "$DLOCK" 2>/dev/null; then
+            holder=$(cat "$DLOCK/pid" 2>/dev/null || true)
+            if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+                rm -f "$DLOCK/pid" 2>/dev/null || true
+                rmdir "$DLOCK" 2>/dev/null || true
+                mkdir "$DLOCK" 2>/dev/null || exit 0
+            else
+                exit 0
+            fi
+        fi
+        printf '%s\n' "$$" > "$DLOCK/pid" 2>/dev/null || true
+        trap 'rm -f "$DLOCK/pid" 2>/dev/null || true; rmdir "$DLOCK" 2>/dev/null || true' EXIT
+    fi
 fi
 
 log(){ echo "easynode-health: $*"; }
@@ -1493,6 +1617,7 @@ write_status(){
     cat > "$tmp" 2>/dev/null <<JSONEOF
 {
   "checked": "$(date '+%Y-%m-%d %H:%M:%S%z')",
+  "checked_epoch": $(date +%s),
   "status": "$st",
   "domain": "$dom",
   "xray_local_ok": $xo,
@@ -1508,25 +1633,30 @@ JSONEOF
 }
 
 load_backoff(){
+    XRAY_FAIL_COUNT=0
+    XRAY_LAST_RESTART=0
     CF_FAIL_COUNT=0
     CF_LAST_RESTART=0
     if [ -f "$STATE" ]; then
         local k v
         while IFS='=' read -r k v || [ -n "$k" ]; do
             case "$k" in
-                cf_fail_count)   [[ $v =~ ^[0-9]+$ ]] && CF_FAIL_COUNT=$v ;;
-                cf_last_restart) [[ $v =~ ^[0-9]+$ ]] && CF_LAST_RESTART=$v ;;
+                xray_fail_count)   [[ $v =~ ^[0-9]+$ ]] && XRAY_FAIL_COUNT=$v ;;
+                xray_last_restart) [[ $v =~ ^[0-9]+$ ]] && XRAY_LAST_RESTART=$v ;;
+                cf_fail_count)     [[ $v =~ ^[0-9]+$ ]] && CF_FAIL_COUNT=$v ;;
+                cf_last_restart)   [[ $v =~ ^[0-9]+$ ]] && CF_LAST_RESTART=$v ;;
             esac
         done < "$STATE"
     fi
 }
 
 save_backoff(){
-    atomic_write "$STATE" "$(printf 'cf_fail_count=%s\ncf_last_restart=%s\n' "$1" "$2")" || true
-}
-
-reset_backoff(){
-    rm -f "$STATE" 2>/dev/null || true
+    if [ "${XRAY_FAIL_COUNT:-0}" -eq 0 ] && [ "${CF_FAIL_COUNT:-0}" -eq 0 ]; then
+        rm -f "$STATE" 2>/dev/null || true
+    else
+        atomic_write "$STATE" "$(printf 'xray_fail_count=%s\nxray_last_restart=%s\ncf_fail_count=%s\ncf_last_restart=%s\n' \
+            "${XRAY_FAIL_COUNT:-0}" "${XRAY_LAST_RESTART:-0}" "${CF_FAIL_COUNT:-0}" "${CF_LAST_RESTART:-0}")" || true
+    fi
 }
 
 backoff_cooldown(){
@@ -1547,25 +1677,55 @@ WS_PATH=${WS_PATH:-}
 [ "$PORT" != 0 ] || exit 0
 
 ACTION="none"
+load_backoff
 
-# ---- 1. xray：本地回环端口必须有人应答 ----
+# ---- 1. xray：本地回环端口必须有人应答（带指数退避与时钟回拨保护）----
 xray_ok=0
 for i in 1 2 3; do
     code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$PORT/" 2>/dev/null || true)
     [ "$code" = "404" ] && { xray_ok=1; break; }
     sleep 1
 done
-if [ "$xray_ok" != 1 ]; then
-    log "xray 未应答（code=${code:-无}），重启 easynode-xray"
-    restart_unit easynode-xray || true
-    ACTION="restart-xray"
-    sleep 6
-    for i in 1 2 3; do
-        code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$PORT/" 2>/dev/null || true)
-        [ "$code" = "404" ] && { xray_ok=1; break; }
-        sleep 2
-    done
-    [ "$xray_ok" = 1 ] && log "xray 已恢复" || log "xray 重启后仍未应答"
+if [ "$xray_ok" = 1 ]; then
+    if [ "$XRAY_FAIL_COUNT" -gt 0 ]; then
+        XRAY_FAIL_COUNT=0
+        XRAY_LAST_RESTART=0
+        save_backoff
+    fi
+else
+    NOW=$(date +%s)
+    XR_COOLDOWN=$(backoff_cooldown "$XRAY_FAIL_COUNT")
+    XR_ELAPSED=$((NOW - XRAY_LAST_RESTART))
+    if [ "$XRAY_FAIL_COUNT" -gt 0 ] && [ "$XR_ELAPSED" -lt 0 ]; then
+        XRAY_LAST_RESTART="$NOW"
+        save_backoff
+        XR_ELAPSED=0
+    fi
+    if [ "$XRAY_FAIL_COUNT" -gt 0 ] && [ "$XR_ELAPSED" -lt "$XR_COOLDOWN" ]; then
+        log "xray 未应答，退避冷却中（连续失败 ${XRAY_FAIL_COUNT} 次，剩余 $((XR_COOLDOWN - XR_ELAPSED))s）"
+        ACTION="backoff-xray"
+    else
+        log "xray 未应答（code=${code:-无}），重启 easynode-xray"
+        XRAY_FAIL_COUNT=$((XRAY_FAIL_COUNT + 1))
+        XRAY_LAST_RESTART="$NOW"
+        save_backoff
+        restart_unit easynode-xray || true
+        ACTION="restart-xray"
+        sleep 6
+        for i in 1 2 3; do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "http://127.0.0.1:$PORT/" 2>/dev/null || true)
+            [ "$code" = "404" ] && { xray_ok=1; break; }
+            sleep 2
+        done
+        if [ "$xray_ok" = 1 ]; then
+            log "xray 已恢复"
+            XRAY_FAIL_COUNT=0
+            XRAY_LAST_RESTART=0
+            save_backoff
+        else
+            log "xray 重启后仍未应答"
+        fi
+    fi
 fi
 
 # ---- 2. 取当前隧道域名：只认当前 cloudflared 进程本次启动日志，找不到再回退持久化文件 ----
@@ -1635,16 +1795,22 @@ probe_dom(){
 DOM=$(get_dom)
 RECHECK_NEEDED=0
 
-# ---- 3. cloudflared：隧道必须端到端可达（带指数退避）----
+# ---- 3. cloudflared：隧道必须端到端可达（带指数退避与时钟回拨保护）----
 if [ -n "$DOM" ] && probe_dom "$DOM" 3; then
-    reset_backoff
+    CF_FAIL_COUNT=0
+    CF_LAST_RESTART=0
+    save_backoff
     atomic_write "$DOMAIN_FILE" "$(printf '%s\n' "$DOM")" || true
 else
-    load_backoff
     NOW=$(date +%s)
     COOLDOWN=$(backoff_cooldown "$CF_FAIL_COUNT")
     ELAPSED=$((NOW - CF_LAST_RESTART))
-    if [ "$CF_FAIL_COUNT" -gt 0 ] && [ "$ELAPSED" -ge 0 ] && [ "$ELAPSED" -lt "$COOLDOWN" ]; then
+    if [ "$CF_FAIL_COUNT" -gt 0 ] && [ "$ELAPSED" -lt 0 ]; then
+        CF_LAST_RESTART="$NOW"
+        save_backoff
+        ELAPSED=0
+    fi
+    if [ "$CF_FAIL_COUNT" -gt 0 ] && [ "$ELAPSED" -lt "$COOLDOWN" ]; then
         log "隧道不可用，退避冷却中（连续失败 ${CF_FAIL_COUNT} 次，剩余 $((COOLDOWN - ELAPSED))s）"
         write_status fail "$DOM" "$xray_ok" "backoff"
         exit 1
@@ -1657,7 +1823,8 @@ else
         log "无法确认隧道域名，重启 easynode-cloudflared 以取得域名"
     fi
     CF_FAIL_COUNT=$((CF_FAIL_COUNT + 1))
-    save_backoff "$CF_FAIL_COUNT" "$NOW"
+    CF_LAST_RESTART="$NOW"
+    save_backoff
 
     CURSOR=""
     if [ "$H_INIT" = "systemd" ] && command -v journalctl >/dev/null 2>&1; then
@@ -1674,12 +1841,18 @@ else
     ACTION="restart-cloudflared"
     RECHECK_NEEDED=1
     DOM=""
+    SCOPED=0
+    if [ "$H_INIT" = "openrc" ] || [ -n "$NEW_INV" ] || [ -n "$CURSOR" ]; then
+        SCOPED=1
+    fi
     for i in 1 2 3 4 5 6; do
         sleep 5
         CAND=$(get_dom_from_log "$NEW_INV" "$CURSOR" "$RESTART_AT")
-        if [ -n "$CAND" ] && { [ -z "$OLD_DEAD_DOM" ] || [ "$CAND" != "$OLD_DEAD_DOM" ]; }; then
-            DOM="$CAND"
-            break
+        if [ -n "$CAND" ]; then
+            if [ -z "$OLD_DEAD_DOM" ] || [ "$CAND" != "$OLD_DEAD_DOM" ] || [ "$SCOPED" -eq 1 ] || probe_dom "$CAND" 1; then
+                DOM="$CAND"
+                break
+            fi
         fi
     done
 fi
@@ -1705,7 +1878,9 @@ fi
 if [ "$RECHECK_NEEDED" -eq 1 ]; then
     sleep 2
     if probe_dom "$DOM" 2; then
-        reset_backoff
+        CF_FAIL_COUNT=0
+        CF_LAST_RESTART=0
+        save_backoff
         log "复检通过：https://$DOM/ -> 404"
         write_status ok "$DOM" "$xray_ok" "$ACTION"
         exit 0
@@ -1793,37 +1968,81 @@ INFO=$BASE/info
 NODE=$BASE/node.txt
 DOMAIN_FILE=$BASE/tunnel.domain
 OUT=$BASE/node-opt.txt
-LOCK_FILE=$BASE/.lock
+LOCK_FILE=/run/easynode.lock
 
-# 校验优选地址：仅允许合法域名、IPv4 或 IPv6（拒绝含端口、@/?/#/& 等注入字符）
+is_valid_ipv4(){
+    local ip="$1" o1 o2 o3 o4
+    [[ $ip =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    o1=${BASH_REMATCH[1]} o2=${BASH_REMATCH[2]} o3=${BASH_REMATCH[3]} o4=${BASH_REMATCH[4]}
+    (( 10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255 ))
+}
+
+is_valid_ipv6(){
+    local s="$1" has_dc=0 left="" right="" part groups=0
+    local -a arr
+    [[ $s == *:* && $s != *:::* && $s != *::*::* ]] || return 1
+    # 拒绝首部或尾部单冒号（允许 :: 开头或结尾）
+    [[ $s != :* || $s == ::* ]] || return 1
+    [[ $s != *: || $s == *:: ]] || return 1
+    if [[ $s == *::* ]]; then
+        has_dc=1
+        left=${s%%::*}
+        right=${s#*::}
+    else
+        left=$s
+        right=""
+    fi
+    # 校验左侧分组
+    if [ -n "$left" ]; then
+        IFS=':' read -ra arr <<< "$left"
+        for part in "${arr[@]}"; do
+            [[ $part =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+            groups=$((groups + 1))
+        done
+    fi
+    # 校验右侧分组（末尾一段允许内嵌 IPv4，如 ::ffff:1.2.3.4）
+    if [ -n "$right" ]; then
+        IFS=':' read -ra arr <<< "$right"
+        local idx last_idx=$((${#arr[@]} - 1))
+        for idx in "${!arr[@]}"; do
+            part=${arr[$idx]}
+            if [ "$idx" -eq "$last_idx" ] && [[ $part == *.* ]]; then
+                is_valid_ipv4 "$part" || return 1
+                groups=$((groups + 2))
+            else
+                [[ $part =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+                groups=$((groups + 1))
+            fi
+        done
+    fi
+    if [ "$has_dc" -eq 1 ]; then
+        (( groups < 8 ))
+    else
+        (( groups == 8 ))
+    fi
+}
+
+# 校验优选地址：仅允许合法域名、IPv4 或严格 IPv6（拒绝含端口、@/?/#/& 等注入字符）
 validate_opt_host(){
-    local raw="$1" bare="$1" o1 o2 o3 o4
+    local raw="$1" bare="$1"
     [ -n "$raw" ] || return 1
     [ "${#raw}" -le 253 ] || return 1
     case "$raw" in
         *[^A-Za-z0-9.\[\]:-]*) return 1 ;;
     esac
-    # IPv4
-    if [[ $raw =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]]; then
-        o1=${BASH_REMATCH[1]} o2=${BASH_REMATCH[2]} o3=${BASH_REMATCH[3]} o4=${BASH_REMATCH[4]}
-        (( 10#$o1 <= 255 && 10#$o2 <= 255 && 10#$o3 <= 255 && 10#$o4 <= 255 )) || return 1
-        return 0
+    if [[ $raw =~ ^[0-9.]+$ ]]; then
+        is_valid_ipv4 "$raw" && return 0 || return 1
     fi
-    # IPv6（带或不带方括号，至少包含两个冒号且仅含十六进制与冒号）
     if [[ $raw == \[*\] ]]; then
         bare=${raw#\[}
         bare=${bare%\]}
+        is_valid_ipv6 "$bare" && return 0 || return 1
     fi
-    if [[ $bare == *:*:* && $bare =~ ^[0-9A-Fa-f:]+$ ]]; then
-        # 最多允许一个 :: 压缩段，不能出现 :::
-        [[ $bare != *:::* ]] || return 1
-        local dbl=${bare//[^:]/}
-        [[ $bare != *::*::* ]] || return 1
-        return 0
+    if [[ $raw == *:* ]]; then
+        is_valid_ipv6 "$raw" && return 0 || return 1
     fi
-    # 若包含冒号或方括号但不是合法 IPv6（如 host:port），直接拒绝
     case "$raw" in
-        *:*|*\[*|*\]*) return 1 ;;
+        *\[*|*\]*) return 1 ;;
     esac
     # 合法域名（至少两段标签，每段 1-63 字符，首尾为字母数字）
     [[ $raw =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+$ ]]
@@ -1843,23 +2062,44 @@ atomic_write(){
 
 [ -f "$INFO" ] || { echo "未部署（缺 $INFO）" >&2; exit 1; }
 
-# 全局互斥锁：显式切换时等待最多 10 秒，定时刷新拿不到锁直接退出
-if [ "${EASYNODE_LOCKED:-0}" != "1" ] && command -v flock >/dev/null 2>&1; then
-    exec 9>>"$LOCK_FILE"
-    chmod 600 "$LOCK_FILE" 2>/dev/null || true
-    if [ -n "${1:-}" ] || [ -n "${OPT_DOMAIN:-}" ]; then
-        flock -w 10 9 || { echo "另一个操作正在进行，请稍后重试" >&2; exit 1; }
+# 全局互斥锁：校验 FD 9 是否真实指向锁文件；显式切换时等待最多 10 秒，定时刷新拿不到锁直接退出
+if [ ! -w "$(dirname "$LOCK_FILE")" ]; then
+    LOCK_FILE="$BASE/.lock"
+fi
+if ! { [ -e /proc/$$/fd/9 ] && [ -e "$LOCK_FILE" ] && [ /proc/$$/fd/9 -ef "$LOCK_FILE" ]; }; then
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>>"$LOCK_FILE"
+        chmod 600 "$LOCK_FILE" 2>/dev/null || true
+        if [ "$#" -ge 1 ] || [ -n "${OPT_DOMAIN:-}" ]; then
+            flock -w 10 9 || { echo "另一个操作正在进行，请稍后重试" >&2; exit 1; }
+        else
+            flock -n 9 || exit 0
+        fi
     else
-        flock -n 9 || exit 0
+        DLOCK="${LOCK_FILE}.d"
+        if ! mkdir "$DLOCK" 2>/dev/null; then
+            holder=$(cat "$DLOCK/pid" 2>/dev/null || true)
+            if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
+                rm -f "$DLOCK/pid" 2>/dev/null || true
+                rmdir "$DLOCK" 2>/dev/null || true
+                mkdir "$DLOCK" 2>/dev/null || exit 0
+            else
+                exit 0
+            fi
+        fi
+        printf '%s\n' "$$" > "$DLOCK/pid" 2>/dev/null || true
+        trap 'rm -f "$DLOCK/pid" 2>/dev/null || true; rmdir "$DLOCK" 2>/dev/null || true' EXIT
     fi
-    export EASYNODE_LOCKED=1
 fi
 
 DEF_OPT="cf.090227.xyz"
+REPAIR_SAVED=0
 if [ -f "$BASE/opt-domain" ]; then
     SAVED_OPT=$(tr -d ' \t\r\n' < "$BASE/opt-domain" 2>/dev/null || true)
     if validate_opt_host "$SAVED_OPT"; then
         DEF_OPT="$SAVED_OPT"
+    else
+        REPAIR_SAVED=1
     fi
 fi
 if [ "$#" -ge 1 ]; then
@@ -1892,7 +2132,7 @@ case "$OPT_HOST" in
     *:*)   OPT_HOST="[$OPT_HOST]" ;;
 esac
 
-if [ -n "${1:-}" ] || [ -n "${OPT_DOMAIN:-}" ] || [ ! -f "$BASE/opt-domain" ]; then
+if [ "$#" -ge 1 ] || [ -n "${OPT_DOMAIN:-}" ] || [ ! -f "$BASE/opt-domain" ] || [ "$REPAIR_SAVED" -eq 1 ]; then
     atomic_write "$BASE/opt-domain" "$(printf '%s\n' "$OPT")" || exit 1
 fi
 
@@ -1971,7 +2211,7 @@ install_uninstaller(){
 # 卸载使用随安装保存的版本，不能临时从远端拉取其他版本的删除逻辑。
 {
     printf '%s\n' '#!/bin/bash' 'set -eo pipefail' 'RED= RESET='
-    declare -p BASE_DIR BIN_DIR OWNER
+    declare -p BASE_DIR BIN_DIR OWNER LOCK_FILE
     declare -f check_root detect_init acquire_global_lock release_global_lock ownership_error load_owner \
         check_managed check_entrypoints check_units uninstall_step uninstall check_swap remove_swap stop_owned_units
     printf '%s\n' 'uninstall'
@@ -2130,10 +2370,11 @@ render_main_panel(){
     is_unit_active "easynode-xray" "$init_mode" && xray_ok=1
     is_unit_active "easynode-cloudflared" "$init_mode" && cf_ok=1
 
-    # 读取健康状态（若 health.json 记录的是旧域名，视为待校验；超过 5 分钟视为过期）
-    local h_status h_checked h_cf_rst h_rel h_dom cur_dom h_age=-1 h_stale=0
+    # 读取健康状态（优先使用跨平台 epoch 秒，兼容 Alpine busybox；超过 5 分钟视为过期）
+    local h_status h_checked h_epoch h_cf_rst h_rel h_dom cur_dom h_age=-1 h_stale=0 now_ep
     h_status=$(json_val "$BASE_DIR/health.json" "status")
     h_checked=$(json_val "$BASE_DIR/health.json" "checked")
+    h_epoch=$(json_val "$BASE_DIR/health.json" "checked_epoch")
     h_dom=$(json_val "$BASE_DIR/health.json" "domain")
     h_cf_rst=$(json_val "$BASE_DIR/health.json" "cloudflared_restarts")
     [ -n "$h_cf_rst" ] || h_cf_rst=0
@@ -2141,8 +2382,19 @@ render_main_panel(){
     if [ -n "$cur_dom" ] && [ -n "$h_dom" ] && [ "$h_dom" != "$cur_dom" ]; then
         h_status=""
     fi
-    h_rel=$(rel_time "$h_checked")
-    h_age=$(ts_age_sec "$h_checked")
+    if [[ $h_epoch =~ ^[0-9]+$ ]]; then
+        now_ep=$(date +%s)
+        h_age=$((now_ep - h_epoch))
+        [ "$h_age" -lt 0 ] && h_age=0
+        if [ "$h_age" -lt 60 ]; then h_rel="${h_age} 秒前"
+        elif [ "$h_age" -lt 3600 ]; then h_rel="$((h_age / 60)) 分钟前"
+        elif [ "$h_age" -lt 86400 ]; then h_rel="$((h_age / 3600)) 小时前"
+        else h_rel="$((h_age / 86400)) 天前"
+        fi
+    else
+        h_rel=$(rel_time "$h_checked")
+        h_age=$(ts_age_sec "$h_checked")
+    fi
     if [ -n "$h_status" ] && [ "$h_age" -gt 300 ]; then
         h_stale=1
     fi
@@ -2456,14 +2708,15 @@ page_restart_services(){
 
     # 在子作用域持锁执行重启与状态文件更新，pause_back 前释放锁
     (
-        if command -v flock >/dev/null 2>&1 && [ -d "$BASE_DIR" ]; then
-            exec 9>>"$BASE_DIR/.lock"
-            chmod 600 "$BASE_DIR/.lock" 2>/dev/null || true
+        local lf="/run/easynode.lock"
+        [ -w "$(dirname "$lf")" ] || lf="$BASE_DIR/.lock"
+        if command -v flock >/dev/null 2>&1; then
+            exec 9>>"$lf"
+            chmod 600 "$lf" 2>/dev/null || true
             if ! flock -w 15 9; then
                 echo -e "  ${RED}✗ 另一个 EasyNode 操作正在进行，请稍后重试${RESET}"
                 exit 1
             fi
-            export EASYNODE_LOCKED=1
         fi
 
         old_dom=$(tr -d ' \t\r\n' 2>/dev/null < "$BASE_DIR/tunnel.domain" || true)
@@ -2494,14 +2747,18 @@ page_restart_services(){
             exit 1
         fi
 
+        local scoped=0
         for i in 1 2 3 4 5 6; do
             sleep 3
             cand=""
+            scoped=0
             if [ "$init_mode" = "systemd" ] && command -v journalctl >/dev/null 2>&1; then
                 if [ -n "$new_inv" ]; then
+                    scoped=1
                     cand=$(journalctl _SYSTEMD_INVOCATION_ID="$new_inv" --no-pager 2>/dev/null \
                         | grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' | tail -n1 || true)
                 elif [ -n "$cursor" ]; then
+                    scoped=1
                     cand=$(journalctl -u easynode-cloudflared --after-cursor="$cursor" --no-pager 2>/dev/null \
                         | grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' | tail -n1 || true)
                 else
@@ -2509,12 +2766,15 @@ page_restart_services(){
                         | grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' | tail -n1 || true)
                 fi
             elif [ -f /etc/easynode/cloudflared.log ]; then
+                scoped=1
                 cand=$(grep -oE 'https://[-a-zA-Z0-9]+\.trycloudflare\.com' /etc/easynode/cloudflared.log 2>/dev/null | tail -n1 || true)
             fi
             cand=${cand#https://}
-            if [ -n "$cand" ] && { [ -z "$old_dom" ] || [ "$cand" != "$old_dom" ]; }; then
-                new_dom="$cand"
-                break
+            if [ -n "$cand" ]; then
+                if [ -z "$old_dom" ] || [ "$cand" != "$old_dom" ] || [ "$scoped" -eq 1 ]; then
+                    new_dom="$cand"
+                    break
+                fi
             fi
         done
 
@@ -2553,13 +2813,22 @@ page_logs(){
     local init_mode h_status h_checked h_action h_xr h_cf t1 t2 t3
     init_mode=$(detect_init_mode)
     page_title '自愈记录与日志'
+    local h_epoch h_age=-1 h_stale=0 now_ep
     if [ -f "$BASE_DIR/health.json" ]; then
         h_status=$(json_val "$BASE_DIR/health.json" "status")
         h_checked=$(json_val "$BASE_DIR/health.json" "checked")
+        h_epoch=$(json_val "$BASE_DIR/health.json" "checked_epoch")
         h_action=$(json_val "$BASE_DIR/health.json" "action")
         h_xr=$(json_val "$BASE_DIR/health.json" "xray_restarts")
         h_cf=$(json_val "$BASE_DIR/health.json" "cloudflared_restarts")
-        printf '  %s最近体检  %s%s\n' "$MUTED" "$RESET" "${h_checked:-未知}"
+        if [[ $h_epoch =~ ^[0-9]+$ ]]; then
+            now_ep=$(date +%s)
+            h_age=$((now_ep - h_epoch))
+        else
+            h_age=$(ts_age_sec "$h_checked")
+        fi
+        [ "$h_age" -gt 300 ] && h_stale=1
+        printf '  %s最近体检  %s%s%s\n' "$MUTED" "$RESET" "${h_checked:-未知}" "$([ "$h_stale" -eq 1 ] && printf ' (已过期)' || true)"
         printf '  %s体检结果  %s%s    %s动作  %s%s\n' "$MUTED" "$RESET" "${h_status:-未知}" "$MUTED" "$RESET" "${h_action:-none}"
         printf '  %s累计重启  %sXray %s 次 · Cloudflared %s 次\n' "$MUTED" "$RESET" "${h_xr:-0}" "${h_cf:-0}"
     else
@@ -2568,7 +2837,11 @@ page_logs(){
 
     if [ "$init_mode" = "systemd" ] || [ "$init_mode" = "openrc" ]; then
         is_guard_ok "watchdog" "$init_mode" && t1="正常" || t1="异常/停止"
-        is_guard_ok "health" "$init_mode" && t2="正常" || t2="异常/停止"
+        if is_guard_ok "health" "$init_mode"; then
+            [ "$h_stale" -eq 1 ] && t2="体检过期" || t2="正常"
+        else
+            t2="异常/停止"
+        fi
         is_guard_ok "opt-node" "$init_mode" && t3="正常" || t3="异常/停止"
     else
         t1="未知"; t2="未知"; t3="未知"
@@ -2588,7 +2861,7 @@ page_logs(){
 }
 
 page_deploy(){
-    local direct_link opt_link tmp_script tmp_ea deploy_url deploy_rc=0 got_sha
+    local direct_link opt_link tmp_script tmp_ea deploy_url deploy_rc=0 got_sha got_script_sha ans
     page_title '部署 / 更新节点'
     tmp_script=$(mktemp "${BASE_DIR}/.deploy.XXXXXX") || {
         printf '  %s无法创建临时文件，已取消部署。%s\n' "$RED" "$RESET"
@@ -2601,38 +2874,68 @@ page_deploy(){
         pause_back
         return 1
     }
+    trap 'rm -f "$tmp_script" "$tmp_ea"' RETURN
 
-    deploy_url="https://raw.githubusercontent.com/se-tang/$PU_PROJECT/main/easynode.sh"
     if [[ $PU_ACTIVE == 1 ]]; then
-        pu_fetch >/dev/null 2>&1 || true
-        if ! pu_verify "$PU_DIR/stable"; then
-            rm -f "$tmp_script" "$tmp_ea"
+        if ! pu_fetch >/dev/null 2>&1; then
+            if pu_verify "$PU_DIR/stable"; then
+                printf '  %s⚠️ 无法获取最新发布清单，本地缓存版本：v%s (r%s, %s)%s\n' \
+                    "$YELLOW" "$PU_NEW" "$PU_NEXT" "${PU_COMMIT:0:7}" "$RESET"
+                printf '  是否使用缓存版本继续部署？[y/N]  '
+                read -r ans || return 1
+                case "$ans" in
+                    y|Y|yes|YES) ;;
+                    *)
+                        printf '  已取消部署。\n'
+                        pause_back
+                        return 1
+                        ;;
+                esac
+            else
+                printf '  %s无法获取发布清单且无可用缓存，已取消部署。%s\n' "$RED" "$RESET"
+                pause_back
+                return 1
+            fi
+        elif ! pu_verify "$PU_DIR/stable"; then
             printf '  %s发布清单校验失败，已取消部署。%s\n' "$RED" "$RESET"
             pause_back
             return 1
         fi
         deploy_url="https://raw.githubusercontent.com/se-tang/$PU_PROJECT/$PU_COMMIT/easynode.sh"
+        printf '  正在下载已校验版本：v%s (commit %s)...\n' "$PU_NEW" "${PU_COMMIT:0:7}"
+    else
+        # 非托管模式也先拉取并校验官方发布清单，避免无校验直接执行 main
+        local tmp_manifest
+        tmp_manifest=$(mktemp "${BASE_DIR}/.deploy-ver.XXXXXX") || { pause_back; return 1; }
+        if ! curl -qfsSL --proto '=https' --connect-timeout 5 --max-time 10 --max-filesize 8192 \
+            -o "$tmp_manifest" "$PU_URL/version" || ! pu_verify "$tmp_manifest"; then
+            rm -f "$tmp_manifest"
+            printf '  %s无法获取或校验官方发布清单，已取消部署。%s\n' "$RED" "$RESET"
+            pause_back
+            return 1
+        fi
+        rm -f "$tmp_manifest"
+        deploy_url="https://raw.githubusercontent.com/se-tang/$PU_PROJECT/$PU_COMMIT/easynode.sh"
+        printf '  正在下载已校验版本：v%s (commit %s)...\n' "$PU_NEW" "${PU_COMMIT:0:7}"
     fi
 
     if ! curl -qfsSL --proto '=https' --connect-timeout 5 --max-time 30 --max-filesize 2097152 \
         -o "$tmp_script" "$deploy_url" ||
         ! grep -Fxq '# EasyNode ownership schema: 1' "$tmp_script" ||
         ! bash -n "$tmp_script" 2>/dev/null; then
-        rm -f "$tmp_script" "$tmp_ea"
-        printf '  %s下载失败或脚本校验未通过，已取消部署。%s\n' "$RED" "$RESET"
+        printf '  %s下载失败或脚本语法校验未通过，已取消部署。%s\n' "$RED" "$RESET"
         pause_back
         return 1
     fi
 
-    if [[ $PU_ACTIVE == 1 ]]; then
-        sed -n "/bin\/ea.*<<'PEOF'/,/^PEOF$/p" "$tmp_script" | sed '1d;$d' > "$tmp_ea"
-        got_sha=$(sha256sum < "$tmp_ea" | cut -d' ' -f1)
-        if [[ ! -s $tmp_ea || $got_sha != "$PU_SOURCE" ]]; then
-            rm -f "$tmp_script" "$tmp_ea"
-            printf '  %s部署脚本摘要与发布清单不符，已拒绝执行。%s\n' "$RED" "$RESET"
-            pause_back
-            return 1
-        fi
+    sed -n "/bin\/ea.*<<'PEOF'/,/^PEOF$/p" "$tmp_script" | sed '1d;$d' > "$tmp_ea"
+    got_sha=$(sha256sum < "$tmp_ea" | cut -d' ' -f1)
+    got_script_sha=$(sha256sum < "$tmp_script" | cut -d' ' -f1)
+    if [[ ! -s $tmp_ea || $got_sha != "$PU_SOURCE" ]] ||
+       { [[ -n ${PU_SCRIPT_HASH:-} ]] && [[ $got_script_sha != "$PU_SCRIPT_HASH" ]]; }; then
+        printf '  %s部署脚本摘要与发布清单不符，已拒绝执行。%s\n' "$RED" "$RESET"
+        pause_back
+        return 1
     fi
     rm -f "$tmp_ea"
 
@@ -2640,6 +2943,9 @@ page_deploy(){
     rm -f "$tmp_script"
 
     if [ "$deploy_rc" -eq 0 ] || [ "$deploy_rc" -eq 2 ]; then
+        if [ "$deploy_rc" -eq 2 ]; then
+            echo -e "  ${YELLOW}⚠️ 部署已完成，但端到端链路校验未通过，链接可能暂时不可用；守护任务会自动重试（详情见 /etc/easynode/install.log）${RESET}"
+        fi
         direct_link=$(cat "$BASE_DIR/node.txt" 2>/dev/null || true)
         opt_link=$(cat "$BASE_DIR/node-opt.txt" 2>/dev/null || true)
         if [ -n "$direct_link" ]; then
@@ -2660,7 +2966,7 @@ page_deploy(){
 }
 
 page_uninstall(){
-    local ans
+    local ans rc=0
     page_title '卸载清理' "$RED"
     printf '  仅清理本次 EasyNode 安装的资源。\n'
     if [ -f "$BASE_DIR/.swap-inode" ]; then
@@ -2671,7 +2977,12 @@ page_uninstall(){
     case "$ans" in
         y|Y|yes|YES)
             printf '\n'
-            if ! EASY_FROM_PANEL=1 COLUMNS=$((PANEL_W + 4)) /usr/local/lib/easynode/uninstall; then
+            EASY_FROM_PANEL=1 COLUMNS=$((PANEL_W + 4)) /usr/local/lib/easynode/uninstall || rc=$?
+            if [ "$rc" -eq 2 ]; then
+                printf '\n  %s! 已保留非清单文件与卸载入口，请清理上述残留后重新运行卸载。%s\n' "$YELLOW" "$RESET" >&2
+                pause_back
+                return 0
+            elif [ "$rc" -ne 0 ]; then
                 printf '\n  %s✗ 卸载中断，请检查上方错误。%s\n\n' "$RED" "$RESET" >&2
                 exit 1
             fi
@@ -2740,10 +3051,11 @@ pu_verify() {
             -signature <(printf '%s' "$signature" | openssl base64 -d -A) \
             < <(printf '%s\n' "$header" "${lines[1]}") >/dev/null 2>&1 || return 1
     fi
-    read -r project channel PU_NEW PU_NEXT PU_COMMIT PU_HASH PU_SOURCE extra <<< "$header"
+    read -r project channel PU_NEW PU_NEXT PU_COMMIT PU_HASH PU_SOURCE PU_SCRIPT_HASH extra <<< "$header"
     [[ $project == "$PU_PROJECT" && $channel == stable && -z $extra &&
        $PU_NEW =~ ^[0-9]{1,4}(\.[0-9]{1,4}){1,2}$ && $PU_NEXT =~ ^[1-9][0-9]{0,11}$ &&
-       $PU_COMMIT =~ ^[0-9a-f]{40}$ && $PU_HASH =~ ^[0-9a-f]{64}$ && $PU_SOURCE =~ ^[0-9a-f]{64}$ ]] || return 1
+       $PU_COMMIT =~ ^[0-9a-f]{40}$ && $PU_HASH =~ ^[0-9a-f]{64}$ && $PU_SOURCE =~ ^[0-9a-f]{64}$ &&
+       ( -z $PU_SCRIPT_HASH || $PU_SCRIPT_HASH =~ ^[0-9a-f]{64}$ ) ]] || return 1
     if [[ -z $PANEL_KEY ]]; then
         if [[ $signature == unsigned ]]; then
             [[ $PU_HASH =~ ^0{64}$ ]] || return 1
@@ -2821,9 +3133,20 @@ pu_finish() {
 pu_apply() (
     set -o pipefail
     [[ $PU_AVAILABLE == 1 ]] || exit 1
-    local expected=$PU_HEADER stage rel digest
-    exec 9< "$PU_DIR" || exit 1
-    flock -n 9 || exit 3
+    local expected=$PU_HEADER stage rel digest member mode_char
+    local -a extract_list=()
+    exec 8< "$PU_DIR" || exit 1
+    flock -n 8 || exit 3
+    # 与部署/卸载/守护进程共享全局锁，避免并发修改 ea 与卸载脚本
+    local glock="/run/easynode.lock"
+    [ -w "$(dirname "$glock")" ] || glock="$BASE_DIR/.lock"
+    exec 9>>"$glock" || exit 1
+    chmod 600 "$glock" 2>/dev/null || true
+    if [[ $1 == auto ]]; then
+        flock -n 9 || exit 3
+    else
+        flock -w 30 9 || exit 3
+    fi
     pu_cached && pu_verify "$PU_DIR/stable" && [[ $expected == "$PU_HEADER" ]] &&
         (( PU_NEXT > PANEL_REV )) && pu_owned || exit 1
     if [[ $1 == auto ]]; then [[ -f $PU_DIR/mode && $(<"$PU_DIR/mode") == on ]] || exit 1; fi
@@ -2834,7 +3157,20 @@ pu_apply() (
             -o "$stage/bundle" "$PU_URL/$PU_COMMIT.tar.gz" || exit 1
         digest=$(sha256sum < "$stage/bundle") || exit 1
         [[ ${digest%% *} == "$PU_HASH" ]] || exit 1
-        tar -xzf "$stage/bundle" -C "$stage" || exit 1
+        # 严格校验归档成员白名单，拒绝任何符号链接、路径穿越或白名单外文件
+        local line
+        while IFS= read -r line; do
+            mode_char=${line:0:1}
+            member=${line##* }
+            member=${member#./}
+            [[ $mode_char == - ]] || exit 1
+            case "$member" in
+                ea|uninstall) extract_list+=("$member") ;;
+                *) exit 1 ;;
+            esac
+        done < <(tar -tvzf "$stage/bundle") || exit 1
+        (( ${#extract_list[@]} > 0 )) || exit 1
+        tar -xzf "$stage/bundle" -C "$stage" "${extract_list[@]}" || exit 1
     else
         pu_stage_source "$stage" || exit 1
     fi
@@ -2842,6 +3178,12 @@ pu_apply() (
         [[ -f $stage/$rel && ! -L $stage/$rel ]] && bash -n "$stage/$rel" || exit 1
     done
     if [[ -z $PANEL_KEY ]]; then
+        # 无签名模式同时校验全文件摘要（防止篡改面板 heredoc 之外的代码）与内嵌面板摘要
+        if [[ -n ${PU_SCRIPT_HASH:-} ]]; then
+            local full_sha
+            full_sha=$(sha256sum < "$stage/bundle" | cut -d' ' -f1) || exit 1
+            [[ $full_sha == "$PU_SCRIPT_HASH" ]] || exit 5
+        fi
         # The manifest cannot select a URL, a commit to execute or a public key.
         [[ $(pu_digest "$stage") == "$PU_SOURCE" ]] || exit 5
         # A first signing key must come from the verified main source. Verify
@@ -2850,10 +3192,10 @@ pu_apply() (
         [[ -n $PANEL_KEY || $PU_HASH =~ ^0{64}$ ]] || exit 1
         pu_verify "$PU_DIR/stable" && [[ $expected == "$PU_HEADER" ]] || exit 1
         sed -i "s/^PANEL_REV=0$/PANEL_REV=$PU_NEXT/" "$stage/$PU_META" || exit 1
-        pu_build_uninstaller "$stage/bundle" "$stage/uninstall" || rm -f "$stage/uninstall"
+        pu_build_uninstaller "$stage/bundle" "$stage/uninstall" || exit 6
     fi
     if [[ -f $stage/uninstall && ! -L $stage/uninstall ]]; then
-        bash -n "$stage/uninstall" || exit 1
+        bash -n "$stage/uninstall" || exit 6
     fi
     pu_probe "$stage/$PU_ENTRY" && pu_owned || exit 1
     if [[ $1 == auto ]]; then [[ -f $PU_DIR/mode && $(<"$PU_DIR/mode") == on ]] || exit 1; fi
@@ -2874,6 +3216,7 @@ pu_install() {
         3) PU_STATUS=正在更新中 ;;
         4) PU_STATUS=回退异常请检查 ;;
         5) PU_STATUS=源码与发布版本不符 ;;
+        6) PU_STATUS=卸载脚本刷新失败 ;;
         *) PU_STATUS=更新失败 ;;
     esac
     PU_COLOR=$PU_WARN
@@ -2941,6 +3284,7 @@ pu_details() {
         更新失败) printf '  下载或校验失败，保留原版。\n' ;;
         校验失败) printf '  发布信息或签名异常，暂停更新。\n' ;;
         源码与发布版本不符) printf '  已保留原版，请稍后按 1 复查。\n' ;;
+        卸载脚本刷新失败) printf '  新版卸载脚本生成或校验失败，已保留原版。\n' ;;
         缺少依赖) printf '  检查需要 curl 和 openssl。\n' ;;
         非托管面板) printf '  请通过安装脚本打开受管面板。\n' ;;
         *) [[ -z $PU_NOTE ]] || printf '  %s\n' "$PU_NOTE" ;;
@@ -3019,28 +3363,62 @@ pu_digest() {
     sha256sum < "$file" | cut -d' ' -f1
 }
 pu_owned() {
-    local receipt=$BASE_DIR/.sha-ea digest
-    [[ -f $PU_EXE && -O $PU_EXE && ! -L $PU_EXE && -f $receipt && -O $receipt && ! -L $receipt &&
-       $(<"$BASE_DIR/.install-id") == "$PU_ID" && $(readlink /usr/local/bin/easynode) == "$PU_EXE" ]] &&
-        digest=$(sha256sum "$PU_EXE") && [[ $(<"$receipt") == "$PU_ID $digest" ]] &&
-        grep -Fxq "PANEL_REV=$PANEL_REV" "$PU_EXE"
+    local receipt=$BASE_DIR/.sha-ea pending=$BASE_DIR/.sha-ea.pending digest
+    [[ -f $PU_EXE && -O $PU_EXE && ! -L $PU_EXE &&
+       $(<"$BASE_DIR/.install-id") == "$PU_ID" && $(readlink /usr/local/bin/easynode) == "$PU_EXE" ]] || return 1
+    digest=$(sha256sum "$PU_EXE") || return 1
+    if [[ -f $receipt && -O $receipt && ! -L $receipt && $(<"$receipt") == "$PU_ID $digest" ]]; then
+        rm -f "$pending" 2>/dev/null || true
+    elif [[ -f $pending && -O $pending && ! -L $pending && $(<"$pending") == "$PU_ID $digest" ]]; then
+        mv -f "$pending" "$receipt" || return 1
+    else
+        return 1
+    fi
+    grep -Fxq "PANEL_REV=$PANEL_REV" "$PU_EXE"
 }
+# 纯文本提取卸载脚本（绝不 source 或执行下载的 easynode.sh）
 pu_build_uninstaller() (
     local src=$1 dest=$2
     [[ -f $src && ! -L $src ]] || return 1
-    source <(sed '/^case "${ACTION_ARG:-}" in/,$d' "$src") >/dev/null 2>&1 || return 1
-    {
-        printf '%s\n' '#!/bin/bash' 'set -eo pipefail' 'RED= RESET='
-        declare -p BASE_DIR BIN_DIR OWNER
-        declare -f check_root detect_init acquire_global_lock release_global_lock ownership_error load_owner \
-            check_managed check_entrypoints check_units uninstall_step uninstall check_swap remove_swap stop_owned_units
-        printf '%s\n' 'uninstall'
-    } > "$dest" && chmod 700 "$dest" && bash -n "$dest"
+    awk '
+    BEGIN {
+        print "#!/bin/bash"
+        print "set -eo pipefail"
+        print "RED= RESET="
+        split("check_root detect_init acquire_global_lock release_global_lock ownership_error load_owner check_managed check_entrypoints check_units uninstall_step uninstall check_swap remove_swap stop_owned_units", fns, " ")
+        for (i in fns) want[fns[i]] = 1
+        in_fn = 0
+        found = 0
+    }
+    !in_fn && /^(BASE_DIR|BIN_DIR|OWNER|LOCK_FILE)=/ {
+        if (!seen_var[$0]++) print $0
+        next
+    }
+    !in_fn && /^[A-Za-z_][A-Za-z0-9_]*\(\)\{/ {
+        name = $0
+        sub(/\(\)\{.*/, "", name)
+        if (name in want) {
+            in_fn = 1
+            found++
+            print $0
+            next
+        }
+    }
+    in_fn {
+        print $0
+        if ($0 == "}") in_fn = 0
+        next
+    }
+    END {
+        if (found < 14) exit 1
+        print "uninstall"
+    }
+    ' "$src" > "$dest" && chmod 700 "$dest" && bash -n "$dest"
 )
 pu_clear_stage() { rm -f "$1"/{ea,uninstall,bundle,receipt,uninstall-receipt,new,new-uninstall}; rmdir "$1"; }
 pu_replace() (
-    local stage=$1 work digest receipt=$BASE_DIR/.sha-ea
-    local ubin=/usr/local/lib/easynode ufile=/usr/local/lib/easynode/uninstall urec=$BASE_DIR/.sha-uninstall do_uninst=0
+    local stage=$1 work digest receipt=$BASE_DIR/.sha-ea pending=$BASE_DIR/.sha-ea.pending
+    local ubin=/usr/local/lib/easynode ufile=/usr/local/lib/easynode/uninstall urec=$BASE_DIR/.sha-uninstall upend=$BASE_DIR/.sha-uninstall.pending do_uninst=0
     work=$(mktemp -d "${PU_EXE}.XXXXXX") || exit 1
     trap 'rm -f "$work"/{old,new,uold,unew}; rmdir "$work"' EXIT
     install -m 755 "$stage/ea" "$work/new" && ln "$PU_EXE" "$work/old" &&
@@ -3054,31 +3432,41 @@ pu_replace() (
         fi
     fi
     if (( do_uninst )); then
-        install -m 700 "$stage/uninstall" "$work/unew" || do_uninst=0
-        if (( do_uninst )) && [[ -f $ufile ]]; then
-            cp -p "$ufile" "$work/uold" && cp -p "$urec" "$stage/uninstall-receipt" || do_uninst=0
+        install -m 700 "$stage/uninstall" "$work/unew" || exit 6
+        if [[ -f $ufile ]]; then
+            cp -p "$ufile" "$work/uold" && cp -p "$urec" "$stage/uninstall-receipt" || exit 6
         fi
+        digest=$(sha256sum "$work/unew" | awk '{print $1}') || exit 6
+        printf '%s %s  %s\n' "$PU_ID" "$digest" "$ufile" > "$stage/new-uninstall" &&
+            sync "$work/unew" "$stage/new-uninstall" 2>/dev/null || true
+        mv -f "$stage/new-uninstall" "$upend" || exit 6
     fi
+    digest=$(sha256sum "$work/new" | awk '{print $1}') || exit 1
+    printf '%s %s  %s\n' "$PU_ID" "$digest" "$PU_EXE" > "$stage/new" || exit 1
+    sync "$work/new" "$stage/new" 2>/dev/null || true
+    mv -f "$stage/new" "$pending" || exit 1
+    sync "$BASE_DIR" 2>/dev/null || true
     trap '' INT TERM HUP
-    mv -f "$work/new" "$PU_EXE" || exit 1
-    if digest=$(sha256sum "$PU_EXE") && printf '%s %s\n' "$PU_ID" "$digest" > "$stage/new" &&
-        mv -f "$stage/new" "$receipt" && pu_probe "$PU_EXE"; then
+    mv -f "$work/new" "$PU_EXE" || { rm -f "$pending" "$upend"; exit 1; }
+    sync "$(dirname "$PU_EXE")" 2>/dev/null || true
+    if mv -f "$pending" "$receipt" && sync "$BASE_DIR" 2>/dev/null; then :; fi
+    if pu_probe "$PU_EXE"; then
         if (( do_uninst )); then
-            if mv -f "$work/unew" "$ufile" && digest=$(sha256sum "$ufile") &&
-                printf '%s %s\n' "$PU_ID" "$digest" > "$stage/new-uninstall" &&
-                mv -f "$stage/new-uninstall" "$urec"; then
+            if mv -f "$work/unew" "$ufile" && sync "$ubin" 2>/dev/null &&
+               mv -f "$upend" "$urec" && sync "$BASE_DIR" 2>/dev/null; then
                 :
             else
-                rm -f "$stage/new-uninstall"
+                rm -f "$upend"
                 if [[ -f $work/uold ]]; then
                     mv -f "$work/uold" "$ufile" 2>/dev/null || true
                     mv -f "$stage/uninstall-receipt" "$urec" 2>/dev/null || true
                 fi
+                exit 6
             fi
         fi
         exit 0
     fi
-    rm -f "$stage/new" "$stage/new-uninstall"
+    rm -f "$pending" "$upend"
     if mv -f "$work/old" "$PU_EXE" && { [[ $stage/receipt -ef $receipt ]] || mv -f "$stage/receipt" "$receipt"; }; then exit 2; fi
     trap - EXIT
     exit 4
@@ -3139,8 +3527,8 @@ if [ "$INIT" = "none" ]; then
     echo -e "${RED}未检测到 systemd 或 OpenRC，无法创建系统服务，退出${RESET}"
     exit 1
 fi
+acquire_global_lock wait 180 || exit 1
 prepare_owner
-acquire_global_lock wait 30 || exit 1
 check_units
 exec 3>&1
 if [ "$VERBOSE" -eq 0 ]; then
@@ -3313,8 +3701,8 @@ fi
 local file name leftovers=0
 local -a programs=(xray cloudflared health health-loop watchdog watchdog-loop opt-node opt-node-loop)
 uninstall_step 1 '核对安装标识  ' '命令入口 · 服务 · 私有程序'
+acquire_global_lock wait 180 || exit 1
 load_owner
-acquire_global_lock wait 30 || exit 1
 check_entrypoints
 check_swap
 check_units
@@ -3342,6 +3730,7 @@ done
 for name in node.txt node-opt.txt health.json health.state tunnel.meta tunnel.domain opt-domain opt-meta cloudflared.log install.log; do
     rm -f "$BASE_DIR/$name" "$BASE_DIR/$name.tmp"
 done
+rm -f "$BASE_DIR"/.deploy.* "$BASE_DIR/.lock"
 if [[ -d $BASE_DIR/cloudflared-home ]]; then
     rmdir "$BASE_DIR/cloudflared-home" 2>/dev/null || leftovers=1
 fi
@@ -3393,8 +3782,8 @@ if [[ -d $BIN_DIR ]]; then
     rmdir "$BIN_DIR" 2>/dev/null || leftovers=1
 fi
 rm -f "$OWNER" "$BASE_DIR/.lock"
-release_global_lock
 rmdir "$BASE_DIR" 2>/dev/null || leftovers=1
+release_global_lock
 printf '\n  %s%s%s\n' "$border" "${line// /─}" "$reset"
 if (( leftovers )); then
     printf '  已保留非清单文件，请检查：\n  %s\n  %s\n' "$BASE_DIR" "$BIN_DIR" >&2
@@ -3414,8 +3803,9 @@ show_logo
 check_root
 detect_init
 [ "$INIT" = "none" ] && { echo -e "${RED}未检测到 systemd 或 OpenRC，退出${RESET}"; exit 1; }
+acquire_global_lock wait 180 || exit 1
+trap 'release_global_lock' EXIT
 load_owner
-acquire_global_lock wait 30 || exit 1
 check_units
 [ -f "$BASE_DIR/info" ] || { echo -e "${RED}未检测到 $BASE_DIR/info，请先正常部署一次${RESET}"; exit 1; }
 select_mem_tier
@@ -3445,10 +3835,12 @@ echo "  cat $BASE_DIR/health.json"
 
 open_panel_only(){
 check_root
+acquire_global_lock wait 180 || exit 1
 prepare_owner
 if [[ ! -f /usr/local/bin/ea ]] || ! grep -q "^PANEL_KEY='[A-Za-z0-9]" /usr/local/bin/ea; then
     install_panel >/dev/null
 fi
+release_global_lock
 if [ -r /dev/tty ] && [ -w /dev/tty ]; then
     exec /usr/local/bin/ea </dev/tty
 else

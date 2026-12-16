@@ -8,22 +8,29 @@ on:
     paths: ['easynode.sh', 'scripts/**', 'tests/**', '.github/workflows/panel.yml']
   workflow_dispatch:
 permissions:
-  contents: write
+  contents: read
 concurrency: panel-stable
 jobs:
-  release:
+  test:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - name: Offline tests
         run: |
           bash tests/ownership.sh
           bash tests/update.sh
           bash tests/logic.sh
+  release:
+    needs: test
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - name: Sign and publish changed management scripts
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           PANEL_SIGNING_KEY: ${{ secrets.PANEL_SIGNING_KEY }}
         run: |
@@ -36,9 +43,9 @@ jobs:
             git -C "$out" switch --orphan panel-stable
           fi
           revision=$(git rev-list --first-parent --count HEAD)
-          prev=0 prev_commit='' last=''
+          prev=0 prev_commit='' last_bundle='' last='' last_script=''
           if [[ -f $out/version ]]; then
-            read -r _ _ _ prev prev_commit _ last < "$out/version"
+            read -r _ _ _ prev prev_commit last_bundle last last_script < "$out/version"
             if [[ ! $prev =~ ^[1-9][0-9]{0,11}$ ]]; then
               echo "::error::Invalid previous revision in panel-stable/version: $prev" >&2
               exit 1
@@ -57,8 +64,8 @@ jobs:
           fi
           note=$(git log -1 --format=%s | tr -d '[:cntrl:]')
           printf '%s\n' "$PANEL_SIGNING_KEY" | bash scripts/release.sh "$out" "$revision" "$GITHUB_SHA" "$note"
-          read -r _ _ _ _ _ _ digest < "$out/version"
-          [[ $digest != "$last" ]] || exit 0
+          read -r _ _ _ _ _ bundle_hash digest script_hash < "$out/version"
+          [[ $bundle_hash != "$last_bundle" || $digest != "$last" || $script_hash != "$last_script" ]] || exit 0
           cd "$out"
           git add -- version
           if [[ -f $GITHUB_SHA.tar.gz ]]; then git add -- "$GITHUB_SHA.tar.gz"; fi

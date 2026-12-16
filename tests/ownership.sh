@@ -41,6 +41,7 @@ curl(){
     local output=${!#}
     case $output in
         "$BIN_DIR/xray.zip") printf 'fixture\n' > "$output" ;;
+        "$BIN_DIR/xray.zip.dgst") printf 'SHA256= %s\n' "$(sha256sum "$BIN_DIR/xray.zip" | awk '{print $1}')" > "$output" ;;
         "$BIN_DIR/cloudflared.part") printf '#!/bin/sh\necho cloudflared version fixture\n' > "$output" ;;
         *) return 1 ;;
     esac
