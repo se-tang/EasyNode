@@ -2,22 +2,28 @@ name: Stable panel
 on:
   push:
     branches: [main]
-    paths: ['easynode.sh']
+    paths: ['easynode.sh', 'scripts/**', 'tests/**', '.github/workflows/panel.yml']
+  pull_request:
+    branches: [main]
+    paths: ['easynode.sh', 'scripts/**', 'tests/**', '.github/workflows/panel.yml']
   workflow_dispatch:
 permissions:
   contents: write
 concurrency: panel-stable
 jobs:
   release:
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Offline tests
-        run: bash tests/update.sh
+        run: |
+          bash tests/ownership.sh
+          bash tests/update.sh
+          bash tests/logic.sh
       - name: Sign and publish changed management scripts
+        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         env:
           PANEL_SIGNING_KEY: ${{ secrets.PANEL_SIGNING_KEY }}
         run: |
@@ -30,10 +36,24 @@ jobs:
             git -C "$out" switch --orphan panel-stable
           fi
           revision=$(git rev-list --first-parent --count HEAD)
-          prev=0 last=''
+          prev=0 prev_commit='' last=''
           if [[ -f $out/version ]]; then
-            read -r _ _ _ prev _ _ last < "$out/version"
-            [[ $prev =~ ^[1-9][0-9]{0,11}$ ]] && (( revision > prev )) || exit 0
+            read -r _ _ _ prev prev_commit _ last < "$out/version"
+            if [[ ! $prev =~ ^[1-9][0-9]{0,11}$ ]]; then
+              echo "::error::Invalid previous revision in panel-stable/version: $prev" >&2
+              exit 1
+            fi
+            if (( revision < prev )); then
+              echo "::error::Panel revision regressed: $revision < $prev (possible history rewrite)" >&2
+              exit 1
+            fi
+            if (( revision == prev )); then
+              if [[ $prev_commit == "$GITHUB_SHA" ]]; then
+                exit 0
+              fi
+              echo "::error::Panel revision did not advance: $revision == $prev for different commit $GITHUB_SHA" >&2
+              exit 1
+            fi
           fi
           note=$(git log -1 --format=%s | tr -d '[:cntrl:]')
           printf '%s\n' "$PANEL_SIGNING_KEY" | bash scripts/release.sh "$out" "$revision" "$GITHUB_SHA" "$note"

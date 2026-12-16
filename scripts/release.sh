@@ -9,9 +9,20 @@ out=$(cd "$out" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf -- "$work"' EXIT
 mkdir "$work/app"
-project=EasyNode entry=ea meta=ea files=(ea)
+project=EasyNode entry=ea meta=ea files=(ea uninstall)
 sed -n "/bin\/ea.*<<'PEOF'/,/^PEOF$/p" easynode.sh | sed '1d;$d' > "$work/app/ea"
 test -s "$work/app/ea"
+(
+    source <(sed '/^case "${ACTION_ARG:-}" in/,$d' easynode.sh) >/dev/null 2>&1
+    {
+        printf '%s\n' '#!/bin/bash' 'set -eo pipefail' 'RED= RESET='
+        declare -p BASE_DIR BIN_DIR OWNER
+        declare -f check_root detect_init acquire_global_lock release_global_lock ownership_error load_owner \
+            check_managed check_entrypoints check_units uninstall_step uninstall check_swap remove_swap stop_owned_units
+        printf '%s\n' 'uninstall'
+    } > "$work/app/uninstall"
+)
+test -s "$work/app/uninstall"
 source_hash=$(sha256sum < "$work/app/ea")
 cd "$work/app"
 version=$(sed -n 's/^PANEL_VERSION=//p' "$meta")
