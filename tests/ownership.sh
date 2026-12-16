@@ -66,7 +66,7 @@ touch "$root/proc/swaps" "$root/operations"
 sha256sum "$bin/xray" "$bin/cloudflared" "$root/swapfile" "$root/etc/other.conf" "$root/etc/fstab" > "$root/expected"
 preserved(){
     kill -0 "$other"
-    sha256sum -c --quiet "$root/expected"
+    sha256sum -c "$root/expected" >/dev/null 2>&1
     ! grep -Eq '(^| )(xray|cloudflared)(\.service)?( |$)' "$root/operations" || exit 1
 }
 reject(){

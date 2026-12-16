@@ -20,8 +20,20 @@ jobs:
           bash tests/ownership.sh
           bash tests/update.sh
           bash tests/logic.sh
+  test-alpine:
+    runs-on: ubuntu-latest
+    container: alpine:latest
+    steps:
+      - name: Install test dependencies
+        run: apk add --no-cache bash curl ca-certificates openssl util-linux-misc unzip python3 tar git
+      - uses: actions/checkout@v4
+      - name: Offline tests (Alpine/busybox)
+        run: |
+          bash tests/ownership.sh
+          bash tests/update.sh
+          bash tests/logic.sh
   release:
-    needs: test
+    needs: [test, test-alpine]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     permissions:
       contents: write

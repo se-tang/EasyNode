@@ -42,8 +42,10 @@ pu_identify() { PU_ID=$(<"$BASE_DIR/.install-id"); }
             version=$(sed -n '3p' "$root/plain")
             [[ $title == *'○ 尚未部署'* ]]
             [[ $version == *'↑ '* && $version == *'[U]'* ]]
-            [[ $(printf %s "${title%%○*}" | wc -L) == "$(printf %s "${version%%↑*}" | wc -L)" ]]
-            (( $(wc -L < "$root/plain") <= COLUMNS ))
+            # Display width via python3 (busybox wc -L counts bytes, not cells)
+            width() { python3 -c 'import sys,unicodedata; print(max((sum(2 if unicodedata.east_asian_width(c) in "WF" else 1 for c in line) for line in sys.stdin.read().splitlines()), default=0))'; }
+            [[ $(printf %s "${title%%○*}" | width) == "$(printf %s "${version%%↑*}" | width)" ]]
+            (( $(width < "$root/plain") <= COLUMNS ))
         done
     done
 )
@@ -84,7 +86,7 @@ pu_finish
 pu_check normal
 [[ -z $PU_PID && $(wc -l < "$root/requests") == 1 ]]
 # Entering U refreshes a valid cache once. Redrawing after a toggle does not.
-touch -d '5 hours ago' "$PU_DIR/stable"
+touch -d "@$(( $(date +%s) - 18000 ))" "$PU_DIR/stable"
 old_time=$(stat -c %Y "$PU_DIR/stable")
 pu_menu <<< $'3\n3\n0' >/dev/null
 [[ $(wc -l < "$root/requests") == 2 && $PU_AUTO == off ]]
@@ -94,12 +96,12 @@ pu_check normal
 pu_menu <<< $'1\n0' >/dev/null
 [[ $(wc -l < "$root/requests") == 4 ]]
 # A failed check must not renew the previous six-hour window.
-touch -d '5 hours ago' "$PU_DIR/stable"
+touch -d "@$(( $(date +%s) - 18000 ))" "$PU_DIR/stable"
 old_time=$(stat -c %Y "$PU_DIR/stable")
 offline=1
 pu_menu <<< 0 >/dev/null
 [[ $PU_STATUS == 检查失败 && $(stat -c %Y "$PU_DIR/stable") == "$old_time" ]]
-touch -d '7 hours ago' "$PU_DIR/stable"
+touch -d "@$(( $(date +%s) - 25200 ))" "$PU_DIR/stable"
 pu_check normal
 pu_finish
 [[ $PU_STATUS == 检查失败 && $PU_AVAILABLE == 0 ]]
@@ -182,7 +184,7 @@ for svc in rc-service systemctl; do
 done
 chmod 755 "$root/mock/"*
 shortcut="$root/public/bin/easynode"
-touch -d '7 hours ago' "$PU_DIR/stable"
+touch -d "@$(( $(date +%s) - 25200 ))" "$PU_DIR/stable"
 before=$(wc -l < "$root/requests")
 script -qec "bash '$shortcut'" /dev/null <<< $'u\n0\n0' > "$root/menu"
 grep -q '立即更新' "$root/menu"

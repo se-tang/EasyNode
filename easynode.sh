@@ -259,6 +259,16 @@ detect_init(){
     fi
 }
 
+# busybox flock 不支持 -w，统一用 -n 轮询等待
+flock_wait(){
+    local timeout="${1:-180}" waited=0
+    while ! flock -n 9; do
+        [ "$waited" -ge "$timeout" ] && return 1
+        sleep 1
+        waited=$((waited + 1))
+    done
+}
+
 acquire_global_lock(){
     local mode="${1:-wait}" timeout="${2:-180}" lf="${LOCK_FILE:-/run/easynode.lock}"
     local ldir
@@ -280,7 +290,7 @@ acquire_global_lock(){
         fi
         [ "$mode" = "nowait" ] && return 1
         echo -e "  ${YELLOW}等待另一个 EasyNode 操作完成（最多 ${timeout}s）...${RESET}" >&2
-        flock -w "$timeout" 9 || {
+        flock_wait "$timeout" || {
             echo -e "${RED}另一个 EasyNode 操作正在进行，等待锁超时${RESET}" >&2
             return 1
         }
@@ -294,7 +304,7 @@ acquire_global_lock(){
         else
             if ! flock -n 9; then
                 echo -e "  ${YELLOW}等待另一个 EasyNode 操作完成（最多 ${timeout}s）...${RESET}" >&2
-                flock -w "$timeout" 9 || {
+                flock_wait "$timeout" || {
                     exec 9>&- 2>/dev/null || true
                     echo -e "${RED}另一个 EasyNode 操作正在进行，等待锁超时${RESET}" >&2
                     return 1
@@ -350,7 +360,7 @@ upgrade_global_lock(){
     [ -w "$(dirname "$lf")" ] || lf="$BASE_DIR/.lock"
     exec 9>>"$lf" || return 0
     chmod 600 "$lf" 2>/dev/null || true
-    if flock -w 30 9; then
+    if flock_wait 30; then
         rm -f "$EASYNODE_DIR_LOCK/pid" 2>/dev/null || true
         rmdir "$EASYNODE_DIR_LOCK" 2>/dev/null || true
         unset EASYNODE_DIR_LOCK
@@ -607,7 +617,7 @@ if [ "$MEM_TOTAL" -le 512 ] && [ "$SWAP_TOTAL" -lt 256 ]; then
         (umask 077; set -C; : > "$SWAP_FILE")
         stat -c '%d:%i' "$SWAP_FILE" > "$BASE_DIR/.swap-inode"
         if ! { dd if=/dev/zero of="$SWAP_FILE" bs=1M count=$SWAP_SIZE oflag=direct 2>/dev/null || \
-               dd if=/dev/zero of="$SWAP_FILE" bs=1M count=$SWAP_SIZE conv=fdatasync 2>/dev/null; }; then
+               dd if=/dev/zero of="$SWAP_FILE" bs=1M count=$SWAP_SIZE 2>/dev/null; }; then
             rm -f "$SWAP_FILE" "$BASE_DIR/.swap-inode"
             echo -e "  ${YELLOW}⚠️ swap 文件写入失败，已清理残留并跳过${RESET}"
         elif mkswap "$SWAP_FILE" >/dev/null 2>&1 && swapon "$SWAP_FILE" >/dev/null 2>&1; then
@@ -649,8 +659,12 @@ has_zip_tool(){
     command -v unzip >/dev/null 2>&1 && return 0
     command -v python3 >/dev/null 2>&1 && return 0
     command -v bsdtar >/dev/null 2>&1 && return 0
-    if command -v busybox >/dev/null 2>&1 && busybox --list 2>/dev/null | grep -qx unzip; then
-        return 0
+    if command -v busybox >/dev/null 2>&1; then
+        local bb_list
+        bb_list=$(busybox --list 2>/dev/null || true)
+        case $'\n'"$bb_list"$'\n' in
+            *$'\n'unzip$'\n'*) return 0 ;;
+        esac
     fi
     return 1
 }
@@ -795,14 +809,14 @@ fi
 
 if command -v unzip >/dev/null 2>&1; then
     if ! unzip -p "$TMP" xray 2>/dev/null | dd of="$part" bs=1M oflag=direct 2>/dev/null; then
-        if ! unzip -p "$TMP" xray 2>/dev/null | dd of="$part" bs=1M conv=fdatasync 2>/dev/null; then
+        if ! unzip -p "$TMP" xray 2>/dev/null | dd of="$part" bs=1M 2>/dev/null; then
             echo -e "${RED}Xray 解压失败${RESET}"
             rm -f "$TMP" "$part"
             exit 1
         fi
     fi
-elif command -v busybox >/dev/null 2>&1 && busybox --list 2>/dev/null | grep -qx unzip; then
-    if ! busybox unzip -p "$TMP" xray 2>/dev/null | dd of="$part" bs=1M conv=fdatasync 2>/dev/null; then
+elif command -v busybox >/dev/null 2>&1 && case $'\n'"$(busybox --list 2>/dev/null || true)"$'\n' in *$'\n'unzip$'\n'*) true ;; *) false ;; esac; then
+    if ! busybox unzip -p "$TMP" xray 2>/dev/null | dd of="$part" bs=1M 2>/dev/null; then
         echo -e "${RED}Xray 解压失败${RESET}"
         rm -f "$TMP" "$part"
         exit 1
@@ -814,7 +828,7 @@ elif command -v python3 >/dev/null 2>&1; then
         exit 1
     fi
 elif command -v bsdtar >/dev/null 2>&1; then
-    if ! bsdtar -xOf "$TMP" xray 2>/dev/null | dd of="$part" bs=1M conv=fdatasync 2>/dev/null; then
+    if ! bsdtar -xOf "$TMP" xray 2>/dev/null | dd of="$part" bs=1M 2>/dev/null; then
         echo -e "${RED}Xray 解压失败${RESET}"
         rm -f "$TMP" "$part"
         exit 1
@@ -847,10 +861,17 @@ echo -e "  ${GREEN}✓ Xray ${XRAY_VER} 安装完成${RESET}"
 
 port_in_use(){
     # Alpine 可能没有 ss，退回 netstat；都没有就当作空闲（真被占用时服务起不来，Restart 会暴露）
+    local listening=""
     if command -v ss >/dev/null 2>&1; then
-        ss -ltn 2>/dev/null | grep -q ":$1 "
+        listening=$(ss -ltn 2>/dev/null || true)
     elif command -v netstat >/dev/null 2>&1; then
-        netstat -ltn 2>/dev/null | grep -q ":$1 "
+        listening=$(netstat -ltn 2>/dev/null || true)
+    fi
+    if [ -n "$listening" ]; then
+        case "$listening" in
+            *":$1 "*) return 0 ;;
+            *) return 1 ;;
+        esac
     else
         return 1
     fi
@@ -2152,7 +2173,12 @@ else
         exec 9>>"$LOCK_FILE"
         chmod 600 "$LOCK_FILE" 2>/dev/null || true
         if [ "$#" -ge 1 ] || [ -n "${OPT_DOMAIN:-}" ]; then
-            flock -w 10 9 || { echo "另一个操作正在进行，请稍后重试" >&2; exit 1; }
+            waited=0
+            while ! flock -n 9; do
+                [ "$waited" -ge 10 ] && { echo "另一个操作正在进行，请稍后重试" >&2; exit 1; }
+                sleep 1
+                waited=$((waited + 1))
+            done
         else
             flock -n 9 || exit 0
         fi
@@ -2789,12 +2815,18 @@ page_restart_services(){
 
     # 在子作用域持锁执行重启与状态文件更新，pause_back 前释放锁
     (
-        local lf="/run/easynode.lock"
+        local lf="/run/easynode.lock" waited=0
         [ -w "$(dirname "$lf")" ] || lf="$BASE_DIR/.lock"
         if command -v flock >/dev/null 2>&1; then
             exec 9>>"$lf"
             chmod 600 "$lf" 2>/dev/null || true
-            if ! flock -w 15 9; then
+            waited=0
+            while ! flock -n 9; do
+                [ "$waited" -ge 15 ] && break
+                sleep 1
+                waited=$((waited + 1))
+            done
+            if ! flock -n 9; then
                 echo -e "  ${RED}✗ 另一个 EasyNode 操作正在进行，请稍后重试${RESET}"
                 exit 1
             fi
@@ -3233,7 +3265,12 @@ pu_apply() (
     if [[ $1 == auto ]]; then
         flock -n 9 || exit 3
     else
-        flock -w 30 9 || exit 3
+        waited=0
+        while ! flock -n 9; do
+            [ "$waited" -ge 30 ] && exit 3
+            sleep 1
+            waited=$((waited + 1))
+        done
     fi
     pu_cached && pu_verify "$PU_DIR/stable" && [[ $expected == "$PU_HEADER" ]] &&
         (( PU_NEXT > PANEL_REV )) && pu_owned || exit 1

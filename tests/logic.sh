@@ -232,7 +232,7 @@ echo "PASS: Issue 5 (watchdog auto-creates node.txt after deploy timeout)"
 (
     source <(sed '/^DEF_CHOICE=1$/,$d' "$root/usr/local/bin/ea")
     # 9b: Stale health.json (10 minutes ago) must not show 运行正常
-    old_ts=$(date -d '10 minutes ago' '+%Y-%m-%d %H:%M:%S%z')
+    old_ts=$(date -d "@$(( $(date +%s) - 600 ))" '+%Y-%m-%d %H:%M:%S%z')
     cat > "$BASE_DIR/health.json" <<EOF
 {
   "checked": "$old_ts",
@@ -391,8 +391,9 @@ echo "PASS: Issue 12 (OpenRC GOMEMLIMIT and no-swap memory tier tightening)"
     sed -i "s|^PANEL_KEY=.*|PANEL_KEY='$pub'|" "$root/rel-repo/easynode.sh"
     commit=1111111111111111111111111111111111111111
     bash "$root/rel-repo/scripts/release.sh" "$root/rel-out" 5 "$commit" "test" < "$root/key.pem"
-    tar -tzf "$root/rel-out/$commit.tar.gz" | grep -qx 'ea'
-    tar -tzf "$root/rel-out/$commit.tar.gz" | grep -qx 'uninstall'
+    tar -tzf "$root/rel-out/$commit.tar.gz" > "$root/rel-list"
+    grep -qx 'ea' "$root/rel-list"
+    grep -qx 'uninstall' "$root/rel-list"
 
     # Issue 14: page_deploy rejects tampered easynode.sh
     source <(sed '/^DEF_CHOICE=1$/,$d' "$root/usr/local/bin/ea")
