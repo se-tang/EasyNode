@@ -43,6 +43,7 @@ curl(){
         "$BIN_DIR/xray.zip") printf 'fixture\n' > "$output" ;;
         "$BIN_DIR/xray.zip.dgst") printf 'SHA256= %s\n' "$(sha256sum "$BIN_DIR/xray.zip" | awk '{print $1}')" > "$output" ;;
         "$BIN_DIR/cloudflared.part") printf '#!/bin/sh\necho cloudflared version fixture\n' > "$output" ;;
+        "$BIN_DIR/cloudflared.api.json") printf '{"assets":[{"name": "cloudflared-linux-amd64","digest": "sha256:%s"}]}\n' "$(sha256sum "$BIN_DIR/cloudflared.part" | awk '{print $1}')" > "$output" ;;
         *) return 1 ;;
     esac
 }

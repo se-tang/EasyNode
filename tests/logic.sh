@@ -629,4 +629,40 @@ grep -q 'contents: read' .github/workflows/panel.yml
 grep -q 'needs: test' .github/workflows/panel.yml
 echo "PASS: R-6, R-9, R-12 (checked_epoch portability, log page consistency, CI permissions split)"
 
+# ------------------------------------------------------------------
+# Round 3: RETURN trap removal, pinned source download, required script
+# hash, FD9 pre-opened-but-unlocked lock check, embedded-IPv4 IPv6
+# ------------------------------------------------------------------
+! grep -q "trap 'rm -f \"\$tmp_script\"" easynode.sh
+grep -q 'PU_PROJECT/$PU_COMMIT/easynode.sh' easynode.sh
+! grep -q 'EasyNode/main/easynode.sh' easynode.sh
+grep -q 'PU_SCRIPT_HASH:-} ]] || exit 5' easynode.sh
+(
+    prepare_owner
+    INIT=openrc
+    write_managed "$BASE_DIR/info" 600 <<< $'UUID=11111111-2222-3333-4444-555555555555\nPORT=12345\nWS_PATH=abcd1234'
+    printf 'dom.trycloudflare.com\n' > "$BASE_DIR/tunnel.domain"
+    install_opt_node >/dev/null
+    install_panel >/dev/null
+    out=$("$BIN_DIR/opt-node" '1:2:3:4:5:6:1.2.3.4')
+    [[ $out == *'[1:2:3:4:5:6:1.2.3.4]'* ]]
+    # FD 9 pre-opened on the lock file but NOT locked must not bypass:
+    # another holder has the flock, so nowait acquire must fail.
+    mkdir -p "$(dirname "$LOCK_FILE")"
+    flock -x "$LOCK_FILE" /bin/sleep 3 &
+    holder_pid=$!
+    sleep 1
+    (
+        exec 9>>"$LOCK_FILE"
+        if acquire_global_lock nowait; then
+            echo "FAIL: pre-opened unlocked FD9 bypassed global lock" >&2
+            exit 1
+        fi
+    )
+    wait "$holder_pid" 2>/dev/null || true
+    "$BIN_DIR/uninstall" >/dev/null 2>&1
+)
+echo "PASS: Round3 (no RETURN trap, pinned+hashed source, FD9 lock check, embedded IPv4)"
+
+
 echo "ALL LOGIC REGRESSION TESTS PASSED"

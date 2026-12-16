@@ -266,8 +266,24 @@ acquire_global_lock(){
     if [ ! -d "$ldir" ] || [ ! -w "$ldir" ]; then
         [ -d "$BASE_DIR" ] && lf="$BASE_DIR/.lock" || return 0
     fi
-    # 校验 FD 9 是否真实指向锁文件，防止外部伪造环境变量绕过互斥
-    if [ -e /proc/$$/fd/9 ] && [ -e "$lf" ] && [ /proc/$$/fd/9 -ef "$lf" ]; then
+    if [ -n "${EASYNODE_DIR_LOCK:-}" ] && [ "$EASYNODE_DIR_LOCK" = "${lf}.d" ] && [ -f "$EASYNODE_DIR_LOCK/pid" ]; then
+        local held_pid
+        held_pid=$(cut -d: -f1 "$EASYNODE_DIR_LOCK/pid" 2>/dev/null || true)
+        if [ -n "$held_pid" ] && kill -0 "$held_pid" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    # FD 9 指向锁文件不等于已持锁：必须实际 flock 成功
+    if [ -e /proc/$BASHPID/fd/9 ] && [ -e "$lf" ] && [ /proc/$BASHPID/fd/9 -ef "$lf" ] && command -v flock >/dev/null 2>&1; then
+        if flock -n 9; then
+            return 0
+        fi
+        [ "$mode" = "nowait" ] && return 1
+        echo -e "  ${YELLOW}等待另一个 EasyNode 操作完成（最多 ${timeout}s）...${RESET}" >&2
+        flock -w "$timeout" 9 || {
+            echo -e "${RED}另一个 EasyNode 操作正在进行，等待锁超时${RESET}" >&2
+            return 1
+        }
         return 0
     fi
     if command -v flock >/dev/null 2>&1; then
@@ -286,16 +302,32 @@ acquire_global_lock(){
             fi
         fi
     else
-        # 无 flock 时的目录原子锁兜底（带过期 PID 清理）
-        local dlock="${lf}.d" waited=0 holder=""
+        # 无 flock 时的目录原子锁兜底（过期清理：持有者死亡/PID 复用/空锁超时）
+        local dlock="${lf}.d" waited=0 holder="" hpid="" hstart="" cur_start="" stale=0 mtime=0 now=0
         while ! mkdir "$dlock" 2>/dev/null; do
+            stale=0
             if [ -f "$dlock/pid" ]; then
                 holder=$(cat "$dlock/pid" 2>/dev/null || true)
-                if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
-                    rm -f "$dlock/pid" 2>/dev/null || true
-                    rmdir "$dlock" 2>/dev/null || true
-                    continue
+                hpid=${holder%%:*}
+                hstart=${holder#*:}
+                [ "$hstart" = "$holder" ] && hstart=""
+                if [ -z "$hpid" ] || ! kill -0 "$hpid" 2>/dev/null; then
+                    stale=1
+                elif [ -n "$hstart" ] && [ -r "/proc/$hpid/stat" ]; then
+                    cur_start=$(cut -d' ' -f22 "/proc/$hpid/stat" 2>/dev/null || true)
+                    [ -n "$cur_start" ] && [ "$cur_start" != "$hstart" ] && stale=1
                 fi
+            else
+                mtime=$(stat -c %Y "$dlock" 2>/dev/null || echo 0)
+                now=$(date +%s)
+                [ "$mtime" -gt 0 ] && [ $((now - mtime)) -gt 10 ] && stale=1
+            fi
+            if [ "$stale" -eq 1 ]; then
+                if mv "$dlock" "${dlock}.stale.$$" 2>/dev/null; then
+                    rm -f "${dlock}.stale.$$"/pid 2>/dev/null || true
+                    rmdir "${dlock}.stale.$$" 2>/dev/null || true
+                fi
+                continue
             fi
             if [ "$mode" = "nowait" ] || [ "$waited" -ge "$timeout" ]; then
                 [ "$mode" = "wait" ] && echo -e "${RED}另一个 EasyNode 操作正在进行，等待锁超时${RESET}" >&2
@@ -304,14 +336,31 @@ acquire_global_lock(){
             sleep 1
             waited=$((waited + 1))
         done
-        printf '%s\n' "$$" > "$dlock/pid" 2>/dev/null || true
+        printf '%s:%s\n' "$$" "$(cut -d' ' -f22 /proc/$$/stat 2>/dev/null || echo 0)" > "$dlock/pid" 2>/dev/null || true
         EASYNODE_DIR_LOCK="$dlock"
+        export EASYNODE_DIR_LOCK
+    fi
+}
+
+# 部署中途装上 flock 后把目录锁升级为 flock，避免新守护进程改用 flock 后互不排斥
+upgrade_global_lock(){
+    local lf="${LOCK_FILE:-/run/easynode.lock}"
+    [ -n "${EASYNODE_DIR_LOCK:-}" ] || return 0
+    command -v flock >/dev/null 2>&1 || return 0
+    [ -w "$(dirname "$lf")" ] || lf="$BASE_DIR/.lock"
+    exec 9>>"$lf" || return 0
+    chmod 600 "$lf" 2>/dev/null || true
+    if flock -w 30 9; then
+        rm -f "$EASYNODE_DIR_LOCK/pid" 2>/dev/null || true
+        rmdir "$EASYNODE_DIR_LOCK" 2>/dev/null || true
+        unset EASYNODE_DIR_LOCK
+    else
+        exec 9>&- 2>/dev/null || true
     fi
 }
 
 release_global_lock(){
-    local lf="${LOCK_FILE:-/run/easynode.lock}"
-    if [ -e /proc/$$/fd/9 ]; then
+    if [ -e /proc/$BASHPID/fd/9 ]; then
         exec 9>&- 2>/dev/null || true
     fi
     if [ -n "${EASYNODE_DIR_LOCK:-}" ] && [ -d "$EASYNODE_DIR_LOCK" ]; then
@@ -390,19 +439,6 @@ check_managed(){
         return 0
     fi
     ownership_error "$file"
-}
-
-record_managed(){
-    local file=$1 record="$BASE_DIR/.sha-${1##*/}" digest tmp
-    digest=$(sha256sum "$file")
-    tmp=$(mktemp "${record}.XXXXXX")
-    if ! printf '%s %s\n' "$INSTALL_ID" "$digest" > "$tmp"; then
-        rm -f "$tmp"
-        return 1
-    fi
-    chmod 600 "$tmp" 2>/dev/null || true
-    sync "$tmp" 2>/dev/null || true
-    mv -f "$tmp" "$record"
 }
 
 commit_managed(){
@@ -687,6 +723,7 @@ apk)
     ;;
 esac
 echo -e "  ${GREEN}✓ 依赖安装完成${RESET}"
+upgrade_global_lock
 }
 
 
@@ -744,13 +781,16 @@ if [ -z "$want_sha" ]; then
         rm -f "$dgst"
     fi
 fi
-if [ -n "$want_sha" ]; then
-    got_sha=$(sha256sum "$TMP" | awk '{print $1}')
-    if [ "$got_sha" != "$want_sha" ]; then
-        echo -e "${RED}Xray 校验和不匹配（期望 ${want_sha}，实际 ${got_sha}）${RESET}"
-        rm -f "$TMP" "$dgst"
-        exit 1
-    fi
+if [ -z "$want_sha" ]; then
+    echo -e "${RED}无法获取 Xray 官方校验和，已中止安装（可设置 EASYNODE_XRAY_SHA256 后重试）${RESET}"
+    rm -f "$TMP" "$dgst"
+    exit 1
+fi
+got_sha=$(sha256sum "$TMP" | awk '{print $1}')
+if [ "$got_sha" != "$want_sha" ]; then
+    echo -e "${RED}Xray 校验和不匹配（期望 ${want_sha}，实际 ${got_sha}）${RESET}"
+    rm -f "$TMP" "$dgst"
+    exit 1
 fi
 
 if command -v unzip >/dev/null 2>&1; then
@@ -1023,26 +1063,48 @@ if [ -n "${EASYNODE_CF_VERSION:-}" ]; then
     base_url="https://github.com/cloudflare/cloudflared/releases/download/${EASYNODE_CF_VERSION}"
 fi
 
+local cf_asset api_url
 case $ARCH_NAME in
-amd64)
-    URL="${base_url}/cloudflared-linux-amd64"
-    ;;
-arm64)
-    URL="${base_url}/cloudflared-linux-arm64"
-    ;;
+amd64) cf_asset="cloudflared-linux-amd64" ;;
+arm64) cf_asset="cloudflared-linux-arm64" ;;
 esac
+URL="${base_url}/${cf_asset}"
+if [ -n "${EASYNODE_CF_VERSION:-}" ]; then
+    api_url="https://api.github.com/repos/cloudflare/cloudflared/releases/tags/${EASYNODE_CF_VERSION}"
+else
+    api_url="https://api.github.com/repos/cloudflare/cloudflared/releases/latest"
+fi
 
 echo "  下载 cloudflared..."
 DID_HEAVY_IO=1
 curl -fsSL --proto '=https' --retry 5 --connect-timeout 15 --max-time 120 "$URL" -o "$BIN_DIR/cloudflared.part"
-if [ -n "${EASYNODE_CF_SHA256:-}" ]; then
-    local got_sha
-    got_sha=$(sha256sum "$BIN_DIR/cloudflared.part" | awk '{print $1}')
-    if [ "$got_sha" != "$EASYNODE_CF_SHA256" ]; then
-        echo -e "${RED}cloudflared 校验和不匹配（期望 ${EASYNODE_CF_SHA256}，实际 ${got_sha}）${RESET}"
-        rm -f "$BIN_DIR/cloudflared.part"
-        exit 1
+local want_sha="${EASYNODE_CF_SHA256:-}" got_sha
+if [ -z "$want_sha" ]; then
+    local api_tmp="$BIN_DIR/cloudflared.api.json"
+    if curl -fsSL --proto '=https' --retry 3 --connect-timeout 10 --max-time 30 \
+        -H 'Accept: application/vnd.github+json' "$api_url" -o "$api_tmp" 2>/dev/null; then
+        want_sha=$(awk -v asset="\"name\": \"$cf_asset\"" '
+            index($0, asset) { found=1 }
+            found && /"digest": "sha256:/ {
+                line=$0
+                sub(/.*"digest": "sha256:/, "", line)
+                sub(/".*/, "", line)
+                print line
+                exit
+            }' "$api_tmp" 2>/dev/null || true)
     fi
+    rm -f "$api_tmp"
+fi
+if [ -z "$want_sha" ]; then
+    echo -e "${RED}无法获取 cloudflared 官方校验和，已中止安装（可设置 EASYNODE_CF_SHA256 后重试）${RESET}"
+    rm -f "$BIN_DIR/cloudflared.part"
+    exit 1
+fi
+got_sha=$(sha256sum "$BIN_DIR/cloudflared.part" | awk '{print $1}')
+if [ "$got_sha" != "$want_sha" ]; then
+    echo -e "${RED}cloudflared 校验和不匹配（期望 ${want_sha}，实际 ${got_sha}）${RESET}"
+    rm -f "$BIN_DIR/cloudflared.part"
+    exit 1
 fi
 chmod 700 "$BIN_DIR/cloudflared.part"
 
@@ -1338,7 +1400,11 @@ LOCK_FILE="/run/easynode.lock"
 if [ ! -w "$(dirname "$LOCK_FILE")" ]; then
     LOCK_FILE="$BASE_DIR/.lock"
 fi
-if ! { [ -e /proc/$$/fd/9 ] && [ -e "$LOCK_FILE" ] && [ /proc/$$/fd/9 -ef "$LOCK_FILE" ]; }; then
+if [ -n "${EASYNODE_DIR_LOCK:-}" ] && [ "$EASYNODE_DIR_LOCK" = "${LOCK_FILE}.d" ] && [ -f "$EASYNODE_DIR_LOCK/pid" ] && kill -0 "$(cut -d: -f1 "$EASYNODE_DIR_LOCK/pid" 2>/dev/null)" 2>/dev/null; then
+    :
+elif [ -e /proc/$BASHPID/fd/9 ] && [ -e "$LOCK_FILE" ] && [ /proc/$BASHPID/fd/9 -ef "$LOCK_FILE" ] && command -v flock >/dev/null 2>&1; then
+    flock -n 9 || exit 0
+else
     if command -v flock >/dev/null 2>&1; then
         exec 9>>"$LOCK_FILE"
         chmod 600 "$LOCK_FILE" 2>/dev/null || true
@@ -1346,7 +1412,7 @@ if ! { [ -e /proc/$$/fd/9 ] && [ -e "$LOCK_FILE" ] && [ /proc/$$/fd/9 -ef "$LOCK
     else
         DLOCK="${LOCK_FILE}.d"
         if ! mkdir "$DLOCK" 2>/dev/null; then
-            holder=$(cat "$DLOCK/pid" 2>/dev/null || true)
+            holder=$(cut -d: -f1 "$DLOCK/pid" 2>/dev/null || true)
             if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
                 rm -f "$DLOCK/pid" 2>/dev/null || true
                 rmdir "$DLOCK" 2>/dev/null || true
@@ -1355,7 +1421,7 @@ if ! { [ -e /proc/$$/fd/9 ] && [ -e "$LOCK_FILE" ] && [ /proc/$$/fd/9 -ef "$LOCK
                 exit 0
             fi
         fi
-        printf '%s\n' "$$" > "$DLOCK/pid" 2>/dev/null || true
+        printf '%s:%s\n' "$$" "$(cut -d' ' -f22 /proc/$$/stat 2>/dev/null || echo 0)" > "$DLOCK/pid" 2>/dev/null || true
         trap 'rm -f "$DLOCK/pid" 2>/dev/null || true; rmdir "$DLOCK" 2>/dev/null || true' EXIT
     fi
 fi
@@ -1547,7 +1613,11 @@ LOCK_FILE=/run/easynode.lock
 if [ ! -w "$(dirname "$LOCK_FILE")" ]; then
     LOCK_FILE="$BASE/.lock"
 fi
-if ! { [ -e /proc/$$/fd/9 ] && [ -e "$LOCK_FILE" ] && [ /proc/$$/fd/9 -ef "$LOCK_FILE" ]; }; then
+if [ -n "${EASYNODE_DIR_LOCK:-}" ] && [ "$EASYNODE_DIR_LOCK" = "${LOCK_FILE}.d" ] && [ -f "$EASYNODE_DIR_LOCK/pid" ] && kill -0 "$(cut -d: -f1 "$EASYNODE_DIR_LOCK/pid" 2>/dev/null)" 2>/dev/null; then
+    :
+elif [ -e /proc/$BASHPID/fd/9 ] && [ -e "$LOCK_FILE" ] && [ /proc/$BASHPID/fd/9 -ef "$LOCK_FILE" ] && command -v flock >/dev/null 2>&1; then
+    flock -n 9 || exit 0
+else
     if command -v flock >/dev/null 2>&1; then
         exec 9>>"$LOCK_FILE"
         chmod 600 "$LOCK_FILE" 2>/dev/null || true
@@ -1555,7 +1625,7 @@ if ! { [ -e /proc/$$/fd/9 ] && [ -e "$LOCK_FILE" ] && [ /proc/$$/fd/9 -ef "$LOCK
     else
         DLOCK="${LOCK_FILE}.d"
         if ! mkdir "$DLOCK" 2>/dev/null; then
-            holder=$(cat "$DLOCK/pid" 2>/dev/null || true)
+            holder=$(cut -d: -f1 "$DLOCK/pid" 2>/dev/null || true)
             if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
                 rm -f "$DLOCK/pid" 2>/dev/null || true
                 rmdir "$DLOCK" 2>/dev/null || true
@@ -1564,7 +1634,7 @@ if ! { [ -e /proc/$$/fd/9 ] && [ -e "$LOCK_FILE" ] && [ /proc/$$/fd/9 -ef "$LOCK
                 exit 0
             fi
         fi
-        printf '%s\n' "$$" > "$DLOCK/pid" 2>/dev/null || true
+        printf '%s:%s\n' "$$" "$(cut -d' ' -f22 /proc/$$/stat 2>/dev/null || echo 0)" > "$DLOCK/pid" 2>/dev/null || true
         trap 'rm -f "$DLOCK/pid" 2>/dev/null || true; rmdir "$DLOCK" 2>/dev/null || true' EXIT
     fi
 fi
@@ -1995,9 +2065,16 @@ is_valid_ipv6(){
     # 校验左侧分组
     if [ -n "$left" ]; then
         IFS=':' read -ra arr <<< "$left"
-        for part in "${arr[@]}"; do
-            [[ $part =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
-            groups=$((groups + 1))
+        local lidx llast=$((${#arr[@]} - 1))
+        for lidx in "${!arr[@]}"; do
+            part=${arr[$lidx]}
+            if [ "$has_dc" -eq 0 ] && [ "$lidx" -eq "$llast" ] && [[ $part == *.* ]]; then
+                is_valid_ipv4 "$part" || return 1
+                groups=$((groups + 2))
+            else
+                [[ $part =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+                groups=$((groups + 1))
+            fi
         done
     fi
     # 校验右侧分组（末尾一段允许内嵌 IPv4，如 ::ffff:1.2.3.4）
@@ -2066,7 +2143,11 @@ atomic_write(){
 if [ ! -w "$(dirname "$LOCK_FILE")" ]; then
     LOCK_FILE="$BASE/.lock"
 fi
-if ! { [ -e /proc/$$/fd/9 ] && [ -e "$LOCK_FILE" ] && [ /proc/$$/fd/9 -ef "$LOCK_FILE" ]; }; then
+if [ -n "${EASYNODE_DIR_LOCK:-}" ] && [ "$EASYNODE_DIR_LOCK" = "${LOCK_FILE}.d" ] && [ -f "$EASYNODE_DIR_LOCK/pid" ] && kill -0 "$(cut -d: -f1 "$EASYNODE_DIR_LOCK/pid" 2>/dev/null)" 2>/dev/null; then
+    :
+elif [ -e /proc/$BASHPID/fd/9 ] && [ -e "$LOCK_FILE" ] && [ /proc/$BASHPID/fd/9 -ef "$LOCK_FILE" ] && command -v flock >/dev/null 2>&1; then
+    flock -n 9 || exit 0
+else
     if command -v flock >/dev/null 2>&1; then
         exec 9>>"$LOCK_FILE"
         chmod 600 "$LOCK_FILE" 2>/dev/null || true
@@ -2078,7 +2159,7 @@ if ! { [ -e /proc/$$/fd/9 ] && [ -e "$LOCK_FILE" ] && [ /proc/$$/fd/9 -ef "$LOCK
     else
         DLOCK="${LOCK_FILE}.d"
         if ! mkdir "$DLOCK" 2>/dev/null; then
-            holder=$(cat "$DLOCK/pid" 2>/dev/null || true)
+            holder=$(cut -d: -f1 "$DLOCK/pid" 2>/dev/null || true)
             if [ -n "$holder" ] && ! kill -0 "$holder" 2>/dev/null; then
                 rm -f "$DLOCK/pid" 2>/dev/null || true
                 rmdir "$DLOCK" 2>/dev/null || true
@@ -2087,7 +2168,7 @@ if ! { [ -e /proc/$$/fd/9 ] && [ -e "$LOCK_FILE" ] && [ /proc/$$/fd/9 -ef "$LOCK
                 exit 0
             fi
         fi
-        printf '%s\n' "$$" > "$DLOCK/pid" 2>/dev/null || true
+        printf '%s:%s\n' "$$" "$(cut -d' ' -f22 /proc/$$/stat 2>/dev/null || echo 0)" > "$DLOCK/pid" 2>/dev/null || true
         trap 'rm -f "$DLOCK/pid" 2>/dev/null || true; rmdir "$DLOCK" 2>/dev/null || true' EXIT
     fi
 fi
@@ -2861,20 +2942,21 @@ page_logs(){
 }
 
 page_deploy(){
-    local direct_link opt_link tmp_script tmp_ea deploy_url deploy_rc=0 got_sha got_script_sha ans
+    local direct_link opt_link tmp_script='' tmp_ea='' deploy_url deploy_rc=0 got_sha got_script_sha ans
     page_title '部署 / 更新节点'
     tmp_script=$(mktemp "${BASE_DIR}/.deploy.XXXXXX") || {
         printf '  %s无法创建临时文件，已取消部署。%s\n' "$RED" "$RESET"
+        rm -f "$tmp_script" "$tmp_ea"
         pause_back
         return 1
     }
     tmp_ea=$(mktemp "${BASE_DIR}/.deploy-ea.XXXXXX") || {
         rm -f "$tmp_script"
         printf '  %s无法创建临时文件，已取消部署。%s\n' "$RED" "$RESET"
+        rm -f "$tmp_script" "$tmp_ea"
         pause_back
         return 1
     }
-    trap 'rm -f "$tmp_script" "$tmp_ea"' RETURN
 
     if [[ $PU_ACTIVE == 1 ]]; then
         if ! pu_fetch >/dev/null 2>&1; then
@@ -2882,22 +2964,25 @@ page_deploy(){
                 printf '  %s⚠️ 无法获取最新发布清单，本地缓存版本：v%s (r%s, %s)%s\n' \
                     "$YELLOW" "$PU_NEW" "$PU_NEXT" "${PU_COMMIT:0:7}" "$RESET"
                 printf '  是否使用缓存版本继续部署？[y/N]  '
-                read -r ans || return 1
+                read -r ans || { rm -f "$tmp_script" "$tmp_ea"; return 1; }
                 case "$ans" in
                     y|Y|yes|YES) ;;
                     *)
                         printf '  已取消部署。\n'
+                        rm -f "$tmp_script" "$tmp_ea"
                         pause_back
                         return 1
                         ;;
                 esac
             else
                 printf '  %s无法获取发布清单且无可用缓存，已取消部署。%s\n' "$RED" "$RESET"
+                rm -f "$tmp_script" "$tmp_ea"
                 pause_back
                 return 1
             fi
         elif ! pu_verify "$PU_DIR/stable"; then
             printf '  %s发布清单校验失败，已取消部署。%s\n' "$RED" "$RESET"
+            rm -f "$tmp_script" "$tmp_ea"
             pause_back
             return 1
         fi
@@ -2906,11 +2991,12 @@ page_deploy(){
     else
         # 非托管模式也先拉取并校验官方发布清单，避免无校验直接执行 main
         local tmp_manifest
-        tmp_manifest=$(mktemp "${BASE_DIR}/.deploy-ver.XXXXXX") || { pause_back; return 1; }
+        tmp_manifest=$(mktemp "${BASE_DIR}/.deploy-ver.XXXXXX") || { rm -f "$tmp_script" "$tmp_ea"; pause_back; return 1; }
         if ! curl -qfsSL --proto '=https' --connect-timeout 5 --max-time 10 --max-filesize 8192 \
             -o "$tmp_manifest" "$PU_URL/version" || ! pu_verify "$tmp_manifest"; then
             rm -f "$tmp_manifest"
             printf '  %s无法获取或校验官方发布清单，已取消部署。%s\n' "$RED" "$RESET"
+            rm -f "$tmp_script" "$tmp_ea"
             pause_back
             return 1
         fi
@@ -2924,6 +3010,7 @@ page_deploy(){
         ! grep -Fxq '# EasyNode ownership schema: 1' "$tmp_script" ||
         ! bash -n "$tmp_script" 2>/dev/null; then
         printf '  %s下载失败或脚本语法校验未通过，已取消部署。%s\n' "$RED" "$RESET"
+        rm -f "$tmp_script" "$tmp_ea"
         pause_back
         return 1
     fi
@@ -2932,8 +3019,9 @@ page_deploy(){
     got_sha=$(sha256sum < "$tmp_ea" | cut -d' ' -f1)
     got_script_sha=$(sha256sum < "$tmp_script" | cut -d' ' -f1)
     if [[ ! -s $tmp_ea || $got_sha != "$PU_SOURCE" ]] ||
-       { [[ -n ${PU_SCRIPT_HASH:-} ]] && [[ $got_script_sha != "$PU_SCRIPT_HASH" ]]; }; then
+       { [[ -z ${PU_SCRIPT_HASH:-} ]] || [[ $got_script_sha != "$PU_SCRIPT_HASH" ]]; }; then
         printf '  %s部署脚本摘要与发布清单不符，已拒绝执行。%s\n' "$RED" "$RESET"
+        rm -f "$tmp_script" "$tmp_ea"
         pause_back
         return 1
     fi
@@ -3179,11 +3267,10 @@ pu_apply() (
     done
     if [[ -z $PANEL_KEY ]]; then
         # 无签名模式同时校验全文件摘要（防止篡改面板 heredoc 之外的代码）与内嵌面板摘要
-        if [[ -n ${PU_SCRIPT_HASH:-} ]]; then
-            local full_sha
-            full_sha=$(sha256sum < "$stage/bundle" | cut -d' ' -f1) || exit 1
-            [[ $full_sha == "$PU_SCRIPT_HASH" ]] || exit 5
-        fi
+        [[ -n ${PU_SCRIPT_HASH:-} ]] || exit 5
+        local full_sha
+        full_sha=$(sha256sum < "$stage/bundle" | cut -d' ' -f1) || exit 1
+        [[ $full_sha == "$PU_SCRIPT_HASH" ]] || exit 5
         # The manifest cannot select a URL, a commit to execute or a public key.
         [[ $(pu_digest "$stage") == "$PU_SOURCE" ]] || exit 5
         # A first signing key must come from the verified main source. Verify
@@ -3194,9 +3281,8 @@ pu_apply() (
         sed -i "s/^PANEL_REV=0$/PANEL_REV=$PU_NEXT/" "$stage/$PU_META" || exit 1
         pu_build_uninstaller "$stage/bundle" "$stage/uninstall" || exit 6
     fi
-    if [[ -f $stage/uninstall && ! -L $stage/uninstall ]]; then
-        bash -n "$stage/uninstall" || exit 6
-    fi
+    [[ -f $stage/uninstall && ! -L $stage/uninstall ]] || exit 6
+    bash -n "$stage/uninstall" || exit 6
     pu_probe "$stage/$PU_ENTRY" && pu_owned || exit 1
     if [[ $1 == auto ]]; then [[ -f $PU_DIR/mode && $(<"$PU_DIR/mode") == on ]] || exit 1; fi
     pu_verify "$PU_DIR/stable" && [[ $expected == "$PU_HEADER" ]] || exit 1
@@ -3284,7 +3370,7 @@ pu_details() {
         更新失败) printf '  下载或校验失败，保留原版。\n' ;;
         校验失败) printf '  发布信息或签名异常，暂停更新。\n' ;;
         源码与发布版本不符) printf '  已保留原版，请稍后按 1 复查。\n' ;;
-        卸载脚本刷新失败) printf '  新版卸载脚本生成或校验失败，已保留原版。\n' ;;
+        卸载脚本刷新失败) printf '  卸载脚本生成或刷新失败，面板可能已更新；请重新部署一次以刷新卸载脚本。\n' ;;
         缺少依赖) printf '  检查需要 curl 和 openssl。\n' ;;
         非托管面板) printf '  请通过安装脚本打开受管面板。\n' ;;
         *) [[ -z $PU_NOTE ]] || printf '  %s\n' "$PU_NOTE" ;;
@@ -3352,8 +3438,9 @@ pu_identify() {
 }
 pu_stage_source() {
     local stage=$1
+    [[ ${PU_COMMIT:-} =~ ^[0-9a-f]{40}$ ]] || return 1
     curl -qfsS --proto '=https' --connect-timeout 5 --max-time 30 --max-filesize 2097152 \
-        -o "$stage/bundle" 'https://raw.githubusercontent.com/se-tang/EasyNode/main/easynode.sh' || return 1
+        -o "$stage/bundle" "https://raw.githubusercontent.com/se-tang/$PU_PROJECT/$PU_COMMIT/easynode.sh" || return 1
     # Extract only the panel heredoc. Never run the installer or deployment logic.
     sed -n "/bin\/ea.*<<'PEOF'/,/^PEOF$/p" "$stage/bundle" | sed '1d;$d' > "$stage/ea" && [[ -s $stage/ea ]]
 }
@@ -3423,14 +3510,14 @@ pu_replace() (
     trap 'rm -f "$work"/{old,new,uold,unew}; rmdir "$work"' EXIT
     install -m 755 "$stage/ea" "$work/new" && ln "$PU_EXE" "$work/old" &&
         ln "$receipt" "$stage/receipt" && pu_owned || exit 1
-    if [[ -f $stage/uninstall && ! -L $stage/uninstall && -d $ubin && -O $ubin && ! -L $ubin &&
-          -f $ubin/.install-id && $(<"$ubin/.install-id") == "$PU_ID" ]]; then
-        if [[ -f $ufile && ! -L $ufile && -f $urec && ! -L $urec ]]; then
-            digest=$(sha256sum "$ufile") && [[ $(<"$urec") == "$PU_ID $digest" ]] && do_uninst=1
-        elif [[ ! -e $ufile && ! -L $ufile ]]; then
-            do_uninst=1
-        fi
+    [[ -f $stage/uninstall && ! -L $stage/uninstall && -d $ubin && -O $ubin && ! -L $ubin &&
+       -f $ubin/.install-id && $(<"$ubin/.install-id") == "$PU_ID" ]] || exit 6
+    if [[ -f $ufile && ! -L $ufile && -f $urec && ! -L $urec ]]; then
+        digest=$(sha256sum "$ufile") && [[ $(<"$urec") == "$PU_ID $digest" ]] && do_uninst=1
+    elif [[ ! -e $ufile && ! -L $ufile ]]; then
+        do_uninst=1
     fi
+    (( do_uninst )) || exit 6
     if (( do_uninst )); then
         install -m 700 "$stage/uninstall" "$work/unew" || exit 6
         if [[ -f $ufile ]]; then
@@ -3744,7 +3831,7 @@ for name in "${programs[@]}"; do
     check_managed "$BIN_DIR/$name"
     rm -f "$BIN_DIR/$name" "$BASE_DIR/.sha-$name" "$BASE_DIR/.sha-$name.pending"
 done
-rm -f "$BIN_DIR/xray.zip" "$BIN_DIR/cloudflared.part" "$BIN_DIR/xray.part"
+rm -f "$BIN_DIR/xray.zip" "$BIN_DIR/cloudflared.part" "$BIN_DIR/cloudflared.api.json" "$BIN_DIR/xray.part" "$BIN_DIR/xray.zip.dgst"
 
 # 在删除卸载入口和安装标识之前，先检查是否存在未知残留文件；若有残留则保留卸载入口以便清理后重试
 local entry base_entry
@@ -3762,7 +3849,7 @@ for entry in "$BASE_DIR"/* "$BASE_DIR"/.*; do
     base_entry=${entry##*/}
     [[ -e $entry || -L $entry ]] || continue
     case "$base_entry" in
-        .|..|.install-id|.lock|.sha-ea|.sha-ea.pending|.sha-uninstall|.sha-uninstall.pending) ;;
+        .|..|.install-id|.lock|.lock.d|.sha-ea|.sha-ea.pending|.sha-uninstall|.sha-uninstall.pending) ;;
         *) leftovers=1 ;;
     esac
 done
@@ -3781,7 +3868,14 @@ if [[ -d $BIN_DIR ]]; then
     rm -f "$BIN_DIR/.install-id"
     rmdir "$BIN_DIR" 2>/dev/null || leftovers=1
 fi
-rm -f "$OWNER" "$BASE_DIR/.lock"
+rm -f "$OWNER"
+if [ -n "${EASYNODE_DIR_LOCK:-}" ]; then
+    # 目录锁位于 BASE_DIR 内时须先释放并移除锁目录，否则 rmdir 必然失败
+    release_global_lock
+    rm -f "$BASE_DIR/.lock.d/pid" 2>/dev/null || true
+    rmdir "$BASE_DIR/.lock.d" 2>/dev/null || true
+fi
+rm -f "$BASE_DIR/.lock"
 rmdir "$BASE_DIR" 2>/dev/null || leftovers=1
 release_global_lock
 printf '\n  %s%s%s\n' "$border" "${line// /─}" "$reset"
@@ -3835,12 +3929,21 @@ echo "  cat $BASE_DIR/health.json"
 
 open_panel_only(){
 check_root
-acquire_global_lock wait 180 || exit 1
-prepare_owner
-if [[ ! -f /usr/local/bin/ea ]] || ! grep -q "^PANEL_KEY='[A-Za-z0-9]" /usr/local/bin/ea; then
-    install_panel >/dev/null
+if acquire_global_lock nowait; then
+    prepare_owner
+    if [[ ! -f /usr/local/bin/ea ]] || ! grep -q "^PANEL_KEY='[A-Za-z0-9]" /usr/local/bin/ea; then
+        install_panel >/dev/null
+    fi
+    release_global_lock
+elif [[ ! -f /usr/local/bin/ea ]] || ! grep -q "^PANEL_KEY='[A-Za-z0-9]" /usr/local/bin/ea; then
+    # 面板尚不存在/非托管且锁被占用：等待持锁操作完成后再安装
+    acquire_global_lock wait 180 || exit 1
+    prepare_owner
+    if [[ ! -f /usr/local/bin/ea ]] || ! grep -q "^PANEL_KEY='[A-Za-z0-9]" /usr/local/bin/ea; then
+        install_panel >/dev/null
+    fi
+    release_global_lock
 fi
-release_global_lock
 if [ -r /dev/tty ] && [ -w /dev/tty ]; then
     exec /usr/local/bin/ea </dev/tty
 else

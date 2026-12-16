@@ -13,13 +13,17 @@ commit=0123456789012345678901234567890123456789
 cp -r easynode.sh scripts "$root/repo/"
 cd "$root/repo"
 target=easynode.sh
-sed -i -e "s|^PANEL_KEY=.*|PANEL_KEY='$pub'|" -e "s|/usr/local/bin/|$root/public/bin/|g;s|/etc/easynode|$root/state|g" easynode.sh
-mkdir "$root/state" "$root/public/bin"
+sed -i -e "s|^PANEL_KEY=.*|PANEL_KEY='$pub'|" -e "s|/usr/local/bin/|$root/public/bin/|g;s|/usr/local/lib/easynode|$root/private/bin|g;s|/etc/easynode|$root/state|g" easynode.sh
+mkdir -p "$root/state" "$root/public/bin" "$root/private/bin"
 cat /proc/sys/kernel/random/uuid > "$root/state/.install-id"
 sed -n "/bin\/ea.*<<'PEOF'/,/^PEOF$/p" easynode.sh | sed '1d;$d' > "$root/public/bin/ea"
 chmod 755 "$root/public/bin/ea"
 ln -s "$root/public/bin/ea" "$root/public/bin/easynode"
 printf '%s %s\n' "$(<"$root/state/.install-id")" "$(sha256sum "$root/public/bin/ea")" > "$root/state/.sha-ea"
+cp "$root/state/.install-id" "$root/private/bin/.install-id"
+printf '#!/bin/bash\necho old-uninstall\n' > "$root/private/bin/uninstall"
+chmod 700 "$root/private/bin/uninstall"
+printf '%s %s\n' "$(<"$root/state/.install-id")" "$(sha256sum "$root/private/bin/uninstall")" > "$root/state/.sha-uninstall"
 # Load the extracted panel functions without running the installer or menu loop.
 source <(sed '/^DEF_CHOICE=1$/,$d' "$root/public/bin/ea")
 pu_identify() { PU_ID=$(<"$BASE_DIR/.install-id"); }
