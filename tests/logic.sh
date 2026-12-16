@@ -627,7 +627,7 @@ EOF
     "$BIN_DIR/uninstall" >/dev/null 2>&1
 )
 grep -q 'contents: read' .github/workflows/panel.yml
-grep -q 'needs: test' .github/workflows/panel.yml
+grep -q 'needs: \[test' .github/workflows/panel.yml
 echo "PASS: R-6, R-9, R-12 (checked_epoch portability, log page consistency, CI permissions split)"
 
 # ------------------------------------------------------------------
