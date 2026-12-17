@@ -114,7 +114,7 @@ select_mem_tier(){
         MEM_TOTAL=$(awk '/^MemTotal:/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null)
         swap_avail=$(awk '/^SwapTotal:/ {printf "%.0f", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)
     fi
-    [ -z "${MEM_TOTAL:-}" ] && MEM_TOTAL=$(free -m 2>/dev/null | awk '/^Mem:/ {print $2}')
+    [ -z "${MEM_TOTAL:-}" ] && MEM_TOTAL=$(free -m 2>/dev/null | awk '/^Mem:/ {print $2}' || true)
     [ -z "${MEM_TOTAL:-}" ] && MEM_TOTAL=512
     [ -z "${swap_avail:-}" ] && swap_avail=0
 
@@ -496,7 +496,7 @@ write_managed(){
 
 # 先检查所有服务，再变更其中任何一个。目录中已有同名外部服务时拒绝接管。
 check_units(){
-    local unit file name fragment overrides
+    local unit file name fragment overrides reloaded=0
     UNITS=()
     if [[ $INIT == systemd ]]; then
         [[ ! -e $BASE_DIR/.sha-easynode-xray ]] || ownership_error '安装时使用 OpenRC'
@@ -509,7 +509,17 @@ check_units(){
                 [[ $state == not-found ]] || ownership_error "$unit"
                 continue
             fi
-            fragment=$(systemctl show -p FragmentPath --value "$unit") || ownership_error "$unit"
+            fragment=$(systemctl show -p FragmentPath --value "$unit" 2>/dev/null || true)
+            if [[ -z $fragment && -f $file ]]; then
+                # 上次部署在写入 unit 后、daemon-reload 前中断时，文件已落盘且
+                # 归属校验已通过，但 systemd 尚未加载，FragmentPath 为空。
+                # 先 reload 再复查，避免部署与卸载被永久锁死。
+                if (( ! reloaded )); then
+                    systemctl daemon-reload >/dev/null 2>&1 || ownership_error "$unit"
+                    reloaded=1
+                fi
+                fragment=$(systemctl show -p FragmentPath --value "$unit") || ownership_error "$unit"
+            fi
             overrides=$(systemctl show -p DropInPaths --value "$unit") || ownership_error "$unit"
             [[ -z $overrides ]] || ownership_error "$overrides"
             if [[ -f $file ]]; then
@@ -544,11 +554,12 @@ check_units(){
 ensure_swap(){
 echo "[1/6] 检查内存、Swap 与依赖"
 
-# 兼容 busybox 的 free（alpine 无 -m 输出 Mem:/Swap: 行）
-MEM_TOTAL=$(free -m 2>/dev/null | awk '/^Mem:/ {print $2}')
-SWAP_TOTAL=$(free -m 2>/dev/null | awk '/^Swap:/ {print $2}')
-[ -z "$MEM_TOTAL" ] && MEM_TOTAL=$(free 2>/dev/null | awk '/^Mem:/ {printf "%.0f", $2/1024}')
-[ -z "$SWAP_TOTAL" ] && SWAP_TOTAL=$(free 2>/dev/null | awk '/^Swap:/ {printf "%.0f", $2/1024}')
+# 兼容 busybox 的 free（部分变体无 -m 输出 Mem:/Swap: 行）；pipefail 下 free 失败
+# 不能让 set -e 在兜底逻辑之前就终止脚本，故每条管道都容错
+MEM_TOTAL=$(free -m 2>/dev/null | awk '/^Mem:/ {print $2}' || true)
+SWAP_TOTAL=$(free -m 2>/dev/null | awk '/^Swap:/ {print $2}' || true)
+[ -z "$MEM_TOTAL" ] && MEM_TOTAL=$(free 2>/dev/null | awk '/^Mem:/ {printf "%.0f", $2/1024}' || true)
+[ -z "$SWAP_TOTAL" ] && SWAP_TOTAL=$(free 2>/dev/null | awk '/^Swap:/ {printf "%.0f", $2/1024}' || true)
 [ -z "$MEM_TOTAL" ] && MEM_TOTAL=512
 # busybox 变体的 free 可能没有 Swap 行，不兜底的话下面的 -lt 比较会报 test 语法错
 [ -z "$SWAP_TOTAL" ] && SWAP_TOTAL=0
@@ -2319,7 +2330,7 @@ install_uninstaller(){
 {
     printf '%s\n' '#!/bin/bash' 'set -eo pipefail' 'RED= RESET='
     declare -p BASE_DIR BIN_DIR OWNER LOCK_FILE
-    declare -f check_root detect_init acquire_global_lock release_global_lock ownership_error load_owner \
+    declare -f check_root detect_init flock_wait acquire_global_lock release_global_lock ownership_error load_owner \
         check_managed check_entrypoints check_units uninstall_step uninstall check_swap remove_swap stop_owned_units
     printf '%s\n' 'uninstall'
 } | write_managed "$BIN_DIR/uninstall" 700
@@ -3509,7 +3520,7 @@ pu_build_uninstaller() (
         print "#!/bin/bash"
         print "set -eo pipefail"
         print "RED= RESET="
-        split("check_root detect_init acquire_global_lock release_global_lock ownership_error load_owner check_managed check_entrypoints check_units uninstall_step uninstall check_swap remove_swap stop_owned_units", fns, " ")
+        split("check_root detect_init flock_wait acquire_global_lock release_global_lock ownership_error load_owner check_managed check_entrypoints check_units uninstall_step uninstall check_swap remove_swap stop_owned_units", fns, " ")
         for (i in fns) want[fns[i]] = 1
         in_fn = 0
         found = 0
@@ -3534,7 +3545,7 @@ pu_build_uninstaller() (
         next
     }
     END {
-        if (found < 14) exit 1
+        if (found < 15) exit 1
         print "uninstall"
     }
     ' "$src" > "$dest" && chmod 700 "$dest" && bash -n "$dest"
@@ -3573,12 +3584,19 @@ pu_replace() (
     trap '' INT TERM HUP
     mv -f "$work/new" "$PU_EXE" || { rm -f "$pending" "$upend"; exit 1; }
     sync "$(dirname "$PU_EXE")" 2>/dev/null || true
-    if mv -f "$pending" "$receipt" && sync "$BASE_DIR" 2>/dev/null; then :; fi
+    if mv -f "$pending" "$receipt"; then sync "$BASE_DIR" 2>/dev/null || true; fi
     if pu_probe "$PU_EXE"; then
         if (( do_uninst )); then
-            if mv -f "$work/unew" "$ufile" && sync "$ubin" 2>/dev/null &&
-               mv -f "$upend" "$urec" && sync "$BASE_DIR" 2>/dev/null; then
-                :
+            # sync 只是落盘提示：失败不能触发回滚，否则新面板已提交、
+            # 卸载脚本却被回滚，形成半更新。判定链只看 mv 是否成功。
+            local uok=1
+            mv -f "$work/unew" "$ufile" || uok=0
+            if (( uok )); then
+                sync "$ubin" 2>/dev/null || true
+                mv -f "$upend" "$urec" || uok=0
+            fi
+            if (( uok )); then
+                sync "$BASE_DIR" 2>/dev/null || true
             else
                 rm -f "$upend"
                 if [[ -f $work/uold ]]; then

@@ -18,7 +18,7 @@ BEGIN {
     print "#!/bin/bash"
     print "set -eo pipefail"
     print "RED= RESET="
-    split("check_root detect_init acquire_global_lock release_global_lock ownership_error load_owner check_managed check_entrypoints check_units uninstall_step uninstall check_swap remove_swap stop_owned_units", fns, " ")
+    split("check_root detect_init flock_wait acquire_global_lock release_global_lock ownership_error load_owner check_managed check_entrypoints check_units uninstall_step uninstall check_swap remove_swap stop_owned_units", fns, " ")
     for (i in fns) want[fns[i]] = 1
     in_fn = 0
     found = 0
@@ -43,7 +43,7 @@ in_fn {
     next
 }
 END {
-    if (found < 14) exit 1
+    if (found < 15) exit 1
     print "uninstall"
 }
 ' easynode.sh > "$work/app/uninstall"

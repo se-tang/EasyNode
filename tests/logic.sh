@@ -666,4 +666,120 @@ grep -q 'PU_SCRIPT_HASH:-} ]] || exit 5' easynode.sh
 echo "PASS: Round3 (no RETURN trap, pinned+hashed source, FD9 lock check, embedded IPv4)"
 
 
+# ------------------------------------------------------------------
+# Gemini round: free -m failure, uninstaller flock_wait, systemd
+# FragmentPath empty before daemon-reload, pu_replace sync failure
+# ------------------------------------------------------------------
+(
+    prepare_owner
+    INIT=openrc
+    # 1) free without -m support must fall back, not die under pipefail
+    free(){
+        if [[ ${1:-} == -m ]]; then return 1; fi
+        printf '              total        used        free\nMem:        524288      100000      424288\nSwap:       262144           0      262144\n'
+    }
+    ensure_swap >/dev/null
+    # SWAP_TOTAL=256 proves the KB fallback ran (select_mem_tier later
+    # overwrites MEM_TOTAL from /proc/meminfo, so it cannot be asserted)
+    [[ $SWAP_TOTAL == 256 ]]
+    unset -f free
+
+    # 2) standalone uninstaller must define flock_wait and wait out a
+    #    contended global lock instead of command-not-found
+    install_panel >/dev/null
+    grep -q '^flock_wait' "$BIN_DIR/uninstall"
+    sed '$d' "$BIN_DIR/uninstall" > "$root/uninstall-fns"
+    # dedicated lock file: the main test shell may itself hold FD 9
+    flock -x "$root/gemini.lock" /bin/sleep 2 &
+    holder_pid=$!
+    /bin/sleep 1
+    (
+        # mock sleep returns instantly; flock_wait needs real waiting
+        sleep(){ /bin/sleep "$@"; }
+        source "$root/uninstall-fns"
+        LOCK_FILE="$root/gemini.lock"
+        acquire_global_lock wait 10
+        release_global_lock
+    )
+    wait "$holder_pid" 2>/dev/null || true
+    # pu_build_uninstaller and release.sh lists must agree (15 functions)
+    pu_src="$root/gemini-src.sh"
+    cp easynode.sh "$pu_src"
+    source <(sed '/^DEF_CHOICE=1$/,$d' "$root/usr/local/bin/ea")
+    pu_build_uninstaller "$pu_src" "$root/gemini-uninst"
+    grep -q '^flock_wait' "$root/gemini-uninst"
+    grep -q 'flock_wait acquire_global_lock' scripts/release.sh
+    grep -q 'found < 15' scripts/release.sh
+    grep -q 'found < 15' easynode.sh
+
+    # 4) pu_replace: sync failure must not roll back the uninstaller
+    #    after the new panel has been committed (half-update)
+    PU_ID="$INSTALL_ID"
+    PU_NEXT="$PANEL_REV"
+    PU_NEW="$PANEL_VERSION"
+    stage="$root/gemini-stage"
+    mkdir -p "$stage"
+    cp "$root/usr/local/bin/ea" "$stage/ea"
+    cp "$BIN_DIR/uninstall" "$stage/uninstall"
+    printf '# gemini-sync-test\n' >> "$stage/uninstall"
+    sync(){ return 1; }
+    pu_replace "$stage"
+    unset -f sync
+    grep -q 'gemini-sync-test' "$BIN_DIR/uninstall"
+    [[ $(<"$BASE_DIR/.sha-uninstall") == "$INSTALL_ID $(sha256sum "$BIN_DIR/uninstall")" ]]
+    "$BIN_DIR/uninstall" >/dev/null 2>&1
+)
+(
+    # 3) unit file written but daemon-reload never ran (interrupted
+    #    deploy): FragmentPath empty -> reload once, re-check, pass
+    prepare_owner
+    INIT=systemd
+    write_managed "$root/etc/systemd/system/easynode-xray.service" 644 <<< '[Unit]
+Description=fixture'
+    systemctl(){
+        if [[ $1 == daemon-reload ]]; then touch "$root/reloaded"; return 0; fi
+        if [[ $1 == show ]]; then
+            case $3 in
+                LoadState) echo not-found ;;
+                FragmentPath)
+                    if [[ -e $root/reloaded && $5 == easynode-xray.service ]]; then
+                        echo "$root/etc/systemd/system/$5"
+                    elif [[ $5 == easynode-xray.service ]]; then
+                        return 1
+                    fi
+                    ;;
+                DropInPaths) echo '' ;;
+            esac
+            return 0
+        fi
+        return 0
+    }
+    check_units
+    [[ -e $root/reloaded && ${#UNITS[@]} == 1 ]]
+    # Still empty after reload -> ownership error must still fire
+    rm -f "$root/reloaded"
+    systemctl(){
+        if [[ $1 == daemon-reload ]]; then return 0; fi
+        if [[ $1 == show ]]; then
+            case $3 in
+                LoadState) echo not-found ;;
+                FragmentPath) echo '' ;;
+                DropInPaths) echo '' ;;
+            esac
+            return 0
+        fi
+        return 0
+    }
+    rc=0
+    (check_units) >/dev/null 2>&1 || rc=$?
+    [[ $rc != 0 ]]
+    unset -f systemctl
+    rm -f "$root/etc/systemd/system/easynode-xray.service" \
+        "$BASE_DIR/.sha-easynode-xray.service" "$BASE_DIR/.sha-easynode-xray.service.pending"
+    INIT=openrc
+    install_panel >/dev/null
+    "$BIN_DIR/uninstall" >/dev/null 2>&1
+)
+echo "PASS: Gemini round (free -m fallback, uninstaller flock_wait, FragmentPath reload, pu_replace sync)"
+
 echo "ALL LOGIC REGRESSION TESTS PASSED"
